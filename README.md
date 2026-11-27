@@ -1,89 +1,92 @@
 # FeedSense
 
-FeedSense is a web application for collecting individual customer feedback, analyzing sentiment and priority, tracking actions, and preparing customer response drafts.
+FeedSense is a web application for collecting customer feedback, analyzing it, tracking actions, and preparing customer response drafts.
 
-## Implemented modules
+## Current modules
 
-- **Dashboard** — feedback and priority summaries, an action calendar, and a feedback insight view.
-- **Feedback Collection** — submit, search, edit, export, and delete feedback; import CSV rows; preview extracted text from PDFs. PDF preview does not create feedback records.
-- **Analysis** — feedback totals, sentiment and category summaries, a seven-day sentiment trend, top priority feedback, and open individual Actions.
-- **Priority Score** — displays analyzed feedback with its stored priority score and the existing High, Medium, or Low classification. Feedback without a saved priority score is excluded.
-- **Action Tracking** — manages individual feedback Actions, including status, assignee, deadline, and progress updates. Each feedback submission creates its individual Action in the same transaction.
-- **Response Assistant** — prepares tone-based response drafts from selected feedback. A draft can be sent through a business Gmail account after OAuth authorization.
-- **Settings and authentication** — business profile, feedback and priority preferences, notification preferences, appearance, account registration/login, password changes, and password reset.
+- **Dashboard** — shows feedback and priority summaries, an action calendar, and feedback insights.
+- **Feedback Collection** — submit, search, edit, export, and delete individual feedback records; import feedback from CSV; and preview text extracted from PDFs. PDF preview does not create feedback records.
+- **Analysis** — shows feedback totals, sentiment and category summaries, a seven-day sentiment trend, top-priority feedback, and open individual-feedback Actions.
+- **Priority Score** — displays analyzed feedback with its saved numeric priority score and a High, Medium, or Low classification. The current classification maps Negative sentiment to High, Neutral to Medium, and Positive to Low. Records without a saved priority score are excluded.
+- **Action Tracking** — manages Actions, including status, assignee, deadline, and progress updates. Feedback submissions create an individual feedback-linked Action as part of the submission transaction.
+- **Response Assistant** — creates locally composed response drafts for selected feedback, with tone choices and editing. Sending a draft and password-reset email use the optional Gmail OAuth integration.
+- **Settings and authentication** — account registration and login, password changes and reset, business profile, priority preferences, notification preferences, and appearance settings.
 
-The dedicated `/duplicates` page is not present; that route redirects to the Dashboard. Feedback is processed as individual records. Legacy group tables and fields remain in the database schema for compatibility, but the active application does not perform feedback grouping.
+Feedback is processed as individual records. There is no active feedback grouping or duplicate-detection workflow, and no active Ollama integration. Legacy group-related database tables and fields remain in the schema and ORM models for compatibility; current feedback processing and the application modules do not use them for grouping. The `/duplicates` frontend route redirects to the Dashboard.
 
-## Technology and project structure
+## Technologies and project layout
 
-- `frontend/` — React 18, React Router, and Vite.
-- `backend/app/` — FastAPI routers, SQLAlchemy models, services, and authentication.
-- `ai/` — sentiment analysis, category selection, and priority/severity calculations.
-- `database/schema.sql` — base MySQL schema.
-- `database/migrations/` — ordered SQL schema upgrades, including the problem-analysis and feedback-group-membership migration.
-- `backend/tests/` — backend unit and API tests.
+- **Frontend:** React 18, React Router, and Vite 5 (`frontend/`).
+- **Backend:** Python, FastAPI, SQLAlchemy, Pydantic, and Uvicorn (`backend/app/`).
+- **Database:** MySQL through the PyMySQL SQLAlchemy driver. The SQL schema uses InnoDB, `utf8mb4`, and MySQL JSON columns (`database/`). The repository does not pin a MySQL server version.
+- **Analysis:** VADER sentiment analysis and the existing Python category, severity, and priority logic (`ai/` and `backend/app/services/`). The requirements do not include Ollama, SBERT, or NLI dependencies.
+- **Tests:** Python `unittest` tests using isolated SQLite databases where applicable (`backend/tests/`).
 
-Sentiment uses VADER; categories are selected by the existing category logic. Severity and priority are calculated by the existing Python services. The Response Assistant draft text is composed locally by the response service; Gmail is used only for OAuth authorization and sending messages.
+The backend registers APIs for authentication, feedback, Dashboard, Actions, Analysis, CSV/PDF import and preview, Response Assistant, Gmail integration, and settings. The frontend sends API requests to `/api` by default. During Vite development, requests to `/api` are proxied to the local FastAPI server.
 
 ## Requirements
 
-- Python 3.12 (the project virtual environment uses Python 3.12).
-- MySQL 8.0 or compatible MySQL with InnoDB and JSON support.
-- Node.js 20 or newer and npm.
+- Python 3.12 is used by the current project virtual environment. `backend/requirements.txt` lists dependencies without pinning individual versions.
+- Node.js and npm are needed for the frontend. The project does not declare a Node.js engine version.
+- A MySQL database configured for the application. The source schema uses InnoDB and JSON support.
+- Google OAuth configuration and Gmail authorization are needed only for Gmail sending and password-reset email delivery.
 
-Gmail features require Google OAuth credentials and a business Gmail authorization. Other application modules can run without Gmail authorization.
+## Local setup
 
-## Local development setup
+Commands below use PowerShell on Windows. Configure the database and environment for your local machine; do not commit credentials.
 
-Run database commands from the project root. The following examples use PowerShell with `cmd.exe` for MySQL's SQL-file input redirection.
+### 1. Create the database schema
 
-1. Create the base database and schema for a fresh installation:
+For a fresh local database, run the base schema from the project root:
 
-   ```powershell
-   cmd /c "mysql -u root -p < database\schema.sql"
-   ```
+```powershell
+cmd /c "mysql -u root -p < database\schema.sql"
+```
 
-   For an existing database, back it up and apply only the numbered migrations it still needs, in order. These are SQL scripts; the application does not run migrations automatically or maintain a migration history table. Do not rerun a migration that has already been applied. Older grouping-related migrations and schema objects are retained for compatibility with existing databases; active feedback processing does not use them.
+For an existing database, first back it up. The numbered SQL files in `database/migrations/` are applied manually, in order, only when the database still needs them. The application does not apply migrations automatically. Migration `009_feedback_problem_analysis_and_memberships.sql` and related group schema are retained legacy schema; they do not enable active feedback grouping.
 
-2. Create a Python environment and install backend requirements:
+### 2. Install backend dependencies
 
-   ```powershell
-   py -3.12 -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   python -m pip install -r backend\requirements.txt
-   ```
+From the project root:
 
-3. Copy `backend/.env.example` to `backend/.env` and set values for your machine. At minimum, configure the MySQL host, port, database name, username, password, and a private `SECRET_KEY`. The example is for development only. Do not commit credentials.
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r backend\requirements.txt
+```
 
-   Backend settings include `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `APP_ENV`, `SECRET_KEY`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `CORS_ORIGINS`, and `FRONTEND_URL`. Gmail integration uses `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, and `GOOGLE_TOKEN_ENCRYPTION_KEY`.
+### 3. Configure the backend
 
-4. Start the backend from `backend/` so its `.env` configuration is found:
+Copy `backend/.env.example` to `backend/.env` and set values appropriate to the local environment. The application reads these names:
 
-   ```powershell
-   cd backend
-   ..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
-   ```
+- Database and application: `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `APP_ENV`, `SECRET_KEY`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `CORS_ORIGINS`, `FRONTEND_URL`.
+- Optional Gmail integration: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `GOOGLE_TOKEN_ENCRYPTION_KEY`.
+- Optional frontend API base override: `VITE_API_BASE_URL`.
 
-   Health endpoint: `http://127.0.0.1:8000/api/health`
-   Interactive API documentation: `http://127.0.0.1:8000/docs`
+When starting the backend, run it from `backend/` so `backend/.env` is found by `python-dotenv`. Set a private `SECRET_KEY` and do not commit credentials.
 
-5. In a second terminal, install frontend dependencies and run Vite:
+### 4. Start the backend
 
-   ```powershell
-   cd frontend
-   npm ci
-   npm run dev
-   ```
+From the project root:
 
-   Open `http://localhost:5173`. Vite proxies `/api` requests to `http://127.0.0.1:8000`. Create a production frontend build with `npm run build`; Vite writes it to `frontend/dist/`.
+```powershell
+cd backend
+..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
 
-## Frontend and production configuration
+The health endpoint is `http://127.0.0.1:8000/api/health`; interactive API documentation is at `http://127.0.0.1:8000/docs`.
 
-The frontend API base defaults to `/api`. Set `VITE_API_BASE_URL` only when the API is served from a different origin. Configure backend `CORS_ORIGINS` with the exact frontend origin and set `FRONTEND_URL` for password-reset links.
+### 5. Start the frontend
 
-When `APP_ENV=production`, the backend requires a private `SECRET_KEY` of at least 32 bytes, explicit `CORS_ORIGINS`, and `FRONTEND_URL`. Gmail features additionally require the Google OAuth values and a redirect URI that exactly matches the Google Cloud Console configuration.
+In a second terminal, from the project root:
 
-The repository contains no container or hosting deployment manifest. A deployment must provide MySQL, the Python backend environment, and the built frontend. The application does not configure a hosting provider or deploy itself.
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open `http://localhost:5173`. Create a frontend production build locally with `npm run build`; Vite writes it to `frontend/dist/`.
 
 ## Tests
 
