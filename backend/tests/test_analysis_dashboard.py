@@ -16,6 +16,8 @@ from app.services.analytics_service import (
     priority_classification_for_feedback,
     priority_dashboard,
 )
+from app.routers.analysis import get_priority_dashboard
+from types import SimpleNamespace
 
 
 class AnalysisDashboardTests(unittest.TestCase):
@@ -135,6 +137,83 @@ class AnalysisDashboardTests(unittest.TestCase):
         self.assertEqual(first_cache.misses, 1)
         self.assertEqual(second_cache.hits, first_cache.hits + 1)
         self.assertEqual(second_cache.misses, first_cache.misses)
+
+    def test_priority_page_groups_by_current_sentiment_and_preserves_insertion_order(self):
+        today = date(2026, 11, 26)
+        inserted = []
+        entries = (
+            ("Negative", 3.0),
+            ("Positive", 9.0),
+            ("Negative", 8.0),
+            ("Neutral", 7.0),
+            ("Positive", 2.0),
+            ("Negative", 10.0),
+        )
+        for index, (sentiment, score) in enumerate(entries):
+            item = Feedback(
+                business_id=1,
+                customer_name=f"Customer {index}",
+                message=f"{'Positive' if index == 0 else sentiment} item {index}",
+                submitted_at=datetime.combine(today, time(12)),
+                created_at=datetime.combine(today, time(12, index)),
+                priority_score=score,
+                sentiment=sentiment,
+                category="General",
+                status="new",
+            )
+            self.session.add(item)
+            self.session.flush()
+            inserted.append(item)
+
+        def sentiment_result(message):
+            return {"label": message.split()[0], "score": 0.0}
+
+        with patch("app.services.analytics_service.analyze_sentiment", side_effect=sentiment_result):
+            first_page = get_priority_dashboard(
+                start_date=today,
+                end_date=today,
+                all_records=True,
+                page=1,
+                page_size=5,
+                db=self.session,
+                current_user=SimpleNamespace(business_id=1),
+            )
+            second_page = get_priority_dashboard(
+                start_date=today,
+                end_date=today,
+                all_records=True,
+                page=2,
+                page_size=5,
+                db=self.session,
+                current_user=SimpleNamespace(business_id=1),
+            )
+
+        results = first_page["items"] + second_page["items"]
+        expected_ids = [inserted[index].id for index in (2, 5, 3, 0, 1, 4)]
+        self.assertEqual([item["id"] for item in results], expected_ids)
+        self.assertEqual(
+            [item["sentiment"] for item in results],
+            ["Negative", "Negative", "Neutral", "Positive", "Positive", "Positive"],
+        )
+        self.assertEqual([item["score"] for item in results], [8.0, 10.0, 7.0, 3.0, 9.0, 2.0])
+        self.assertEqual(len({item["id"] for item in results}), len(inserted))
+
+    def test_priority_classification_maps_sentiment_consistently(self):
+        cases = (
+            ("The delivery was very late.", "Negative", "High"),
+            ("The application keeps crashing.", "Negative", "High"),
+            ("The payment failed.", "Negative", "High"),
+            ("The staff were rude.", "Negative", "High"),
+            ("The product arrived damaged.", "Negative", "High"),
+            ("The service was disappointing.", "Negative", "High"),
+            ("Please add a dark mode option.", "Neutral", "Medium"),
+            ("The application works fine, but please add a dark mode option.", "Neutral", "Medium"),
+            ("Wonderful experience!", "Positive", "Low"),
+        )
+        for text, expected_sentiment, expected_priority in cases:
+            with self.subTest(text=text):
+                result = priority_classification_for_feedback(text)
+                self.assertEqual(result, {"sentiment": expected_sentiment, "priority": expected_priority})
 
 
 if __name__ == "__main__":

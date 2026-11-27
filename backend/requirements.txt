@@ -6,8 +6,6 @@ pydantic
 python-dotenv
 PyJWT
 vaderSentiment
-scikit-learn
-sentence-transformers
 python-multipart
 pypdf
 cryptography

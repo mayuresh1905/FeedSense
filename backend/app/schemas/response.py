@@ -12,7 +12,6 @@ class ResponseContext(BaseModel):
     category: str | None
     product_service: str | None
     priority_score: float | None
-    similar_complaint_count: int
     message: str
 
 

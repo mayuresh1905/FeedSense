@@ -154,6 +154,72 @@ class SentimentPriorityTests(unittest.TestCase):
                 self.assertLess(severity, 4.0)
                 self.assertEqual(priority, "Medium")
 
+    def test_explicitly_balanced_feedback_is_neutral_and_medium_priority(self):
+        cases = (
+            "The service was neither particularly good nor bad. The overall experience was average, and everything was acceptable.",
+            "The service was neither good nor bad.",
+            "The overall experience was average.",
+            "The experience was acceptable but not particularly good or bad.",
+            "Everything was acceptable, and the service was neither good nor bad.",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                sentiment, _, priority_score, priority = analyze(text)
+                self.assertEqual(sentiment["label"], "Neutral")
+                self.assertEqual(sentiment["score"], 0.0)
+                self.assertEqual(priority_score, 5.0)
+                self.assertEqual(priority, "Medium")
+
+    def test_balanced_neutral_phrases_do_not_override_other_sentiment(self):
+        self.assertEqual(analyze_sentiment("The service was excellent.")["label"], "Positive")
+        self.assertEqual(analyze_sentiment("The service was terrible.")["label"], "Negative")
+        self.assertEqual(
+            analyze_sentiment("The service was average, but the staff were extremely rude.")["label"],
+            "Negative",
+        )
+        self.assertEqual(
+            analyze_sentiment("The service was excellent, but the staff were extremely rude.")["label"],
+            "Negative",
+        )
+
+    def test_problem_request_neutral_and_compliment_examples(self):
+        expected = {
+            "The delivery was very late.": "Negative",
+            "The application keeps crashing.": "Negative",
+            "The payment failed.": "Negative",
+            "The staff were rude.": "Negative",
+            "The product arrived damaged.": "Negative",
+            "The service was disappointing.": "Negative",
+            "Please add a dark mode option.": "Neutral",
+            "Please introduce more payment methods.": "Neutral",
+            "It would be helpful to have an order tracking feature.": "Neutral",
+            "I suggest improving the application navigation.": "Neutral",
+            "Please provide more detailed notifications.": "Neutral",
+            "The overall experience was average.": "Neutral",
+            "The service was neither good nor bad.": "Neutral",
+            "Everything was acceptable.": "Neutral",
+            "The application works as expected.": "Neutral",
+            "Nothing was particularly impressive or disappointing.": "Neutral",
+            "The staff were very helpful.": "Positive",
+            "Excellent customer service.": "Positive",
+            "The delivery was fast and smooth.": "Positive",
+            "I am very satisfied with the product.": "Positive",
+            "Wonderful experience!": "Positive",
+            "The service was neither particularly good nor bad. The overall experience was average, and everything was acceptable.": "Neutral",
+            "The application works fine, but please add a dark mode option.": "Neutral",
+        }
+        for text, expected_label in expected.items():
+            with self.subTest(text=text):
+                self.assertEqual(analyze_sentiment(text)["label"], expected_label)
+
+    def test_complaints_are_not_hidden_by_requests_or_positive_wording(self):
+        for text in (
+            "The application works fine, but the payment keeps failing. Please add a dark mode option.",
+            "The service was excellent, but the staff were extremely rude.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(analyze_sentiment(text)["label"], "Negative")
+
     def test_positive_and_negative_priority_bands_follow_severity(self):
         for text, expected_sentiment, expected_severity, expected_priority in CASES:
             sentiment, severity, priority_score, priority = analyze(text)

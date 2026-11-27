@@ -90,6 +90,15 @@ _CLEAR_POSITIVE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _AMBIGUOUS_NEUTRAL_PATTERN = re.compile(r"\binteresting\s+experience\b", re.IGNORECASE)
+_BALANCED_NEUTRAL_PATTERN = re.compile(
+    r"\bneither(?:\s+\w+){0,2}\s+good\s+nor(?:\s+\w+){0,2}\s+bad\b|"
+    r"\b(?:the\s+)?(?:overall\s+)?(?:service|experience)\s+was\s+average\b|"
+    r"\b(?:the\s+)?(?:service|experience)\s+was\s+acceptable\s+but\s+not\s+"
+    r"(?:particularly\s+)?good\s+or\s+bad\b|"
+    r"\beverything\s+was\s+acceptable\b|"
+    r"\bnothing\s+(?:was\s+)?(?:particularly\s+)?impressive\s+or\s+disappointing\b",
+    re.IGNORECASE,
+)
 _REQUEST_PATTERN = re.compile(
     r"(?:^\s*(?:please\s+)?(?:add|include|provide|introduce|support|offer|create|enable|allow|"
     r"improve|change|make)\b"
@@ -106,6 +115,7 @@ _REQUEST_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _QUESTION_PATTERN = re.compile(r"\?\s*$")
+_CLAUSE_BOUNDARY_PATTERN = re.compile(r"[.!?;,]+|\b(?:and|but|although|though|however|yet)\b", re.IGNORECASE)
 _NEGATION_PREFIX_PATTERN = re.compile(
     r"\b(?:not|never|no\s+longer|doesn't|does\s+not|isn't|is\s+not|"
     r"wasn't|was\s+not|without)\b(?:\W+\w+){0,5}\W*$",
@@ -174,8 +184,14 @@ def analyze_sentiment(text: str) -> dict:
         label = "Neutral"
 
     normalized_text = text or ""
-    request_match = _REQUEST_PATTERN.search(normalized_text)
-    problem_adjustment = _negative_problem_adjustment(normalized_text)
+    balanced_neutral = _BALANCED_NEUTRAL_PATTERN.search(normalized_text)
+    neutralized_text = _BALANCED_NEUTRAL_PATTERN.sub(" ", normalized_text)
+    clauses = [part.strip() for part in _CLAUSE_BOUNDARY_PATTERN.split(normalized_text) if part.strip()]
+    request_clauses = [part for part in clauses if _REQUEST_PATTERN.search(part)]
+    request_match = bool(request_clauses)
+    non_request_text = " ".join(part for part in clauses if part not in request_clauses)
+    problem_text = neutralized_text if balanced_neutral else normalized_text
+    problem_adjustment = _negative_problem_adjustment(problem_text)
     if problem_adjustment is not None:
         compound = problem_adjustment
         label = "Negative"
@@ -184,11 +200,23 @@ def analyze_sentiment(text: str) -> dict:
         compound = max(0.35, compound)
         label = "Positive"
     elif request_match:
-        compound = 0.0
-        label = "Neutral"
+        remaining_compound = float(_analyzer.polarity_scores(non_request_text)["compound"])
+        if non_request_text and remaining_compound <= -0.05:
+            # A request must not hide a separate complaint elsewhere in the
+            # feedback. Preserve VADER's negative score for that remaining text.
+            compound = remaining_compound
+            label = "Negative"
+        else:
+            compound = 0.0
+            label = "Neutral"
     elif _QUESTION_PATTERN.search(normalized_text):
         # A question is a request for information, not by itself a positive or
         # negative experience.
+        compound = 0.0
+        label = "Neutral"
+    elif balanced_neutral and abs(_analyzer.polarity_scores(neutralized_text)["compound"]) < 0.05:
+        # Recognize explicit balance while preserving sentiment from any other
+        # positive or negative statement in the same feedback.
         compound = 0.0
         label = "Neutral"
     elif _AMBIGUOUS_NEUTRAL_PATTERN.search(normalized_text):

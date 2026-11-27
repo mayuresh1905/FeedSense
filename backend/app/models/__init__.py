@@ -158,7 +158,7 @@ class Action(Base):
     def category(self):
         if self.feedback is not None:
             return self.feedback.category
-        return self.similar_group.category if self.similar_group is not None else None
+        return None
 
     @property
     def assignee_name(self):
@@ -168,9 +168,6 @@ class Action(Base):
     def priority_score(self):
         if self.feedback is not None:
             return self.feedback.priority_score
-        if self.similar_group is not None:
-            scores = [item.priority_score for item in self.similar_group.feedback_items if item.priority_score is not None]
-            return max(scores) if scores else None
         return None
 
     @property
@@ -184,8 +181,6 @@ class Action(Base):
 
     @property
     def similar_feedback_count(self):
-        if self.similar_group_id is not None:
-            return len(self.similar_group.feedback_items) if self.similar_group is not None else 0
         return 1 if self.feedback_id is not None and self.feedback is not None else 0
 
 

@@ -28,21 +28,6 @@ def get_analysis_dashboard(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/similar-groups")
-def get_similar_groups(
-    search: str | None = None,
-    category: str | None = None,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=100),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    items, total = analytics_service.list_similar_groups(
-        db, current_user.business_id, search, category, page, page_size,
-    )
-    return {"items": items, "total": total, "page": page, "page_size": page_size}
-
-
 @router.get("/priority")
 def get_priority_dashboard(
     start_date: date | None = None,
@@ -56,6 +41,7 @@ def get_priority_dashboard(
     try:
         return analytics_service.priority_dashboard(
             db, current_user.business_id, start_date, end_date, page, page_size, all_records,
+            group_by_sentiment=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -1,11 +1,11 @@
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ai.sentiment import analyze_sentiment
-from app.models import Action, Feedback, FeedbackGroupMembership, SimilarGroup
+from app.models import Action, Feedback
 
 
 _SENTIMENT_ANALYZER = analyze_sentiment
@@ -73,9 +73,12 @@ def analysis_dashboard(db: Session, business_id: int, start_date: date | None, e
         Action.status.notin_(("completed", "resolved")),
     ).count()
 
-    sentiment_rows = base.with_entities(Feedback.sentiment, func.count(Feedback.id)).group_by(Feedback.sentiment).all()
+    sentiment_rows = base.with_entities(Feedback.id, Feedback.message).all()
     category_rows = base.with_entities(Feedback.category, func.count(Feedback.id)).group_by(Feedback.category).all()
-    sentiment_counts = {label or "Unanalyzed": int(count) for label, count in sentiment_rows}
+    sentiment_counts: dict[str, int] = {}
+    for _, message in sentiment_rows:
+        label = priority_classification_for_feedback(message or "")["sentiment"]
+        sentiment_counts[label] = sentiment_counts.get(label, 0) + 1
     category_counts = {label or "Uncategorized": int(count) for label, count in category_rows}
 
     trend_end = date.today() if all_records else end
@@ -86,44 +89,26 @@ def analysis_dashboard(db: Session, business_id: int, start_date: date | None, e
         Feedback.submitted_at < datetime.combine(trend_end + timedelta(days=1), time.min),
     )
     feedback_rows = trend_query.order_by(Feedback.submitted_at.asc()).all()
+    trend_sentiments = {
+        row.id: priority_classification_for_feedback(row.message or "")["sentiment"]
+        for row in feedback_rows
+    }
     trend = []
     for offset in range(7):
         day = trend_start + timedelta(days=offset)
         daily = [row for row in feedback_rows if row.submitted_at and row.submitted_at.date() == day]
         trend.append({
             "date": day,
-            "positive": sum(row.sentiment == "Positive" for row in daily),
-            "neutral": sum(row.sentiment == "Neutral" for row in daily),
-            "negative": sum(row.sentiment == "Negative" for row in daily),
+            "positive": sum(trend_sentiments[row.id] == "Positive" for row in daily),
+            "neutral": sum(trend_sentiments[row.id] == "Neutral" for row in daily),
+            "negative": sum(trend_sentiments[row.id] == "Negative" for row in daily),
         })
 
     top_priority_issues = priority_results["items"]
 
-    group_query = db.query(SimilarGroup, func.count(Feedback.id).label("period_count")).join(
-        Feedback, Feedback.similar_group_id == SimilarGroup.id,
-    ).filter(
-        SimilarGroup.business_id == business_id,
-        Feedback.business_id == business_id,
-    )
-    if not all_records:
-        group_query = group_query.filter(
-            Feedback.submitted_at >= datetime.combine(start, time.min),
-            Feedback.submitted_at < datetime.combine(end + timedelta(days=1), time.min),
-        )
-    group_counts = group_query.group_by(SimilarGroup.id).having(func.count(Feedback.id) > 1).order_by(
-        func.count(Feedback.id).desc()).limit(5).all()
-    top_groups = [{
-        "id": group.id,
-        "title": group.title,
-        "description": group.representative_text,
-        "category": group.category,
-        "occurrence_count": group.occurrence_count,
-    } | {"occurrence_count": int(period_count)} for group, period_count in group_counts]
     insights = []
     if total:
         insights.append(f"{negative} of {total} feedback items in this period are negative.")
-        if top_groups:
-            insights.append(f"Most recurring issue: {top_groups[0]['title']} ({top_groups[0]['occurrence_count']} related items).")
     if open_actions:
         insights.append(f"{open_actions} actions remain open.")
 
@@ -139,67 +124,16 @@ def analysis_dashboard(db: Session, business_id: int, start_date: date | None, e
         "by_sentiment": [{"label": key, "count": value} for key, value in sentiment_counts.items()],
         "by_category": [{"label": key, "count": value} for key, value in category_counts.items()],
         "sentiment_trend": trend,
-        "top_recurring_issues": top_groups,
+        # Retain the response field for existing clients; no groups are analyzed.
+        "top_recurring_issues": [],
         "top_priority_issues": top_priority_issues,
         "key_insights": insights,
     }
 
 
-def list_similar_groups(
-    db: Session,
-    business_id: int,
-    search: str | None = None,
-    category: str | None = None,
-    page: int = 1,
-    page_size: int = 20,
-) -> tuple[list[dict], int]:
-    member_counts = db.query(
-        FeedbackGroupMembership.similar_group_id.label("group_id"),
-        func.count(func.distinct(FeedbackGroupMembership.feedback_id)).label("member_count"),
-    ).filter(
-        FeedbackGroupMembership.business_id == business_id,
-    ).group_by(FeedbackGroupMembership.similar_group_id).subquery()
-    query = db.query(SimilarGroup, member_counts.c.member_count).join(
-        member_counts, member_counts.c.group_id == SimilarGroup.id,
-    ).filter(
-        SimilarGroup.business_id == business_id,
-        member_counts.c.member_count > 1,
-    )
-    if search:
-        pattern = f"%{search.strip()}%"
-        query = query.filter(or_(SimilarGroup.title.ilike(pattern), SimilarGroup.representative_text.ilike(pattern)))
-    if category:
-        query = query.filter(SimilarGroup.category == category)
-    total = query.count()
-    rows = query.order_by(
-        member_counts.c.member_count.desc(), SimilarGroup.updated_at.desc(), SimilarGroup.id.asc(),
-    ).offset((page - 1) * page_size).limit(page_size).all()
-    items = []
-    for group, member_count in rows:
-        members = db.query(Feedback).join(
-            FeedbackGroupMembership,
-            FeedbackGroupMembership.feedback_id == Feedback.id,
-        ).filter(
-            Feedback.business_id == business_id,
-            FeedbackGroupMembership.business_id == business_id,
-            FeedbackGroupMembership.similar_group_id == group.id,
-        ).order_by(Feedback.submitted_at.desc(), Feedback.id.desc()).all()
-        priorities = [item.priority_score for item in members if item.priority_score is not None]
-        items.append({
-            "id": group.id,
-            "title": group.title,
-            "description": group.representative_text,
-            "category": group.category,
-            "occurrence_count": member_count,
-            "related_feedback_count": member_count,
-            "average_priority_score": round(sum(priorities) / len(priorities), 2) if priorities else None,
-            "suggestion": {"kind": "rule_based", "text": "Review the recurring reports together and consider linking them to one action."},
-        })
-    return items, total
-
-
 def priority_dashboard(db: Session, business_id: int, start_date: date | None, end_date: date | None,
-                       page: int = 1, page_size: int = 20, all_records: bool = False) -> dict:
+                       page: int = 1, page_size: int = 20, all_records: bool = False,
+                       group_by_sentiment: bool = False) -> dict:
     start, end = _all_feedback_bounds(db, business_id) if all_records else _bounds(start_date, end_date)
     query = db.query(Feedback).filter(
         Feedback.business_id == business_id,
@@ -218,7 +152,17 @@ def priority_dashboard(db: Session, business_id: int, start_date: date | None, e
     medium = sum(result["sentiment"] == "Neutral" for result in classifications.values())
     low = sum(result["sentiment"] == "Positive" for result in classifications.values())
     total = len(classifications)
-    items = query.order_by(Feedback.priority_score.desc(), Feedback.submitted_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    sentiment_order = {"Negative": 0, "Neutral": 1, "Positive": 2}
+
+    if group_by_sentiment:
+        ordered_items = query.order_by(Feedback.created_at.asc(), Feedback.id.asc()).all()
+        ordered_items.sort(key=lambda item: sentiment_order[classifications[item.id]["sentiment"]])
+        offset = (page - 1) * page_size
+        items = ordered_items[offset:offset + page_size]
+    else:
+        items = query.order_by(Feedback.priority_score.desc(), Feedback.submitted_at.desc()).offset(
+            (page - 1) * page_size
+        ).limit(page_size).all()
     table_items = []
     for item in items:
         classification = classifications[item.id]
@@ -231,7 +175,6 @@ def priority_dashboard(db: Session, business_id: int, start_date: date | None, e
             "score": item.priority_score,
             "severity_score": item.severity_score,
             "priority": classification["priority"].lower(),
-            "similar_group_id": item.similar_group_id,
         })
     return {
         "start_date": start,
@@ -251,7 +194,4 @@ def priority_dashboard(db: Session, business_id: int, start_date: date | None, e
 def _priority_suggestion(items: list[Feedback]) -> str | None:
     if not items:
         return None
-    lead = items[0]
-    if lead.similar_group_id:
-        return "Review this high-scoring issue with its related feedback before prioritizing an action."
     return "Review this high-scoring feedback and decide whether it needs an action."

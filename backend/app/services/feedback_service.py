@@ -3,10 +3,10 @@ from datetime import date, datetime, time, timedelta
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.models import Action, Business, Feedback, SimilarGroup
+from app.models import Action, Business, Feedback
 from app.schemas.feedback import FeedbackCreate, FeedbackUpdate
 from app.services import action_service
-from app.services.analysis_service import analyze_and_store
+from app.services.analysis_service import analyze_and_store, refresh_feedback_priority
 
 def _new_feedback_record(db: Session, data: FeedbackCreate, business_id: int) -> Feedback:
     if db.query(Business.id).filter(Business.id == business_id).first() is None:
@@ -104,16 +104,9 @@ def update_feedback(db: Session, item: Feedback, data: FeedbackUpdate) -> Feedba
     if message_changed:
         item = analyze_and_store(
             db, item, commit=False, previous_message=previous_message,
-            run_ai_duplicate_detection=False,
         )
-    elif analysis_inputs_changed and item.similar_group_id is not None:
-        group = db.query(SimilarGroup).filter(
-            SimilarGroup.id == item.similar_group_id,
-            SimilarGroup.business_id == item.business_id,
-        ).first()
-        if group is not None:
-            from app.services.analysis_service import _refresh_group_priorities
-            _refresh_group_priorities(db, group)
+    elif analysis_inputs_changed:
+        refresh_feedback_priority(db, item)
     db.commit()
     db.refresh(item)
 
@@ -130,7 +123,6 @@ def _delete_feedback_items(db: Session, items: list[Feedback]) -> None:
     if len(business_ids) > 1:
         raise ValueError("Feedback records must belong to one business")
     business_id = next(iter(business_ids))
-    group_ids = {item.similar_group_id for item in items if item.similar_group_id is not None}
     try:
         for item in items:
             # Actions directly tied to this feedback (and their impact/progress rows)
@@ -143,14 +135,6 @@ def _delete_feedback_items(db: Session, items: list[Feedback]) -> None:
                 db.delete(action)
             db.delete(item)
         db.flush()
-        for group_id in group_ids:
-            group = db.query(SimilarGroup).filter(
-                SimilarGroup.id == group_id,
-                SimilarGroup.business_id == business_id,
-            ).first()
-            if group is not None:
-                from app.services.analysis_service import _sync_group_members
-                _sync_group_members(db, group)
     except Exception:
         db.rollback()
         raise

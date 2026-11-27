@@ -61,7 +61,6 @@ class FeedbackResponse(BaseModel):
     sentiment_score: float | None
     severity_score: float | None = None
     category: str | None
-    similar_group_id: int | None
     priority_score: float | None
     status: str
     created_at: datetime

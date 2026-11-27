@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import unittest
+from types import SimpleNamespace
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database import Base
+from app.models import Action, Business, Feedback
+from app.routers.feedback import view_feedback
+from app.schemas.feedback import FeedbackCreate, FeedbackUpdate
+from app.schemas.response import ResponseContext
+from app.services.feedback_service import create_feedback, update_feedback
+from app.services.response_service import create_draft, get_context, suggest_response
+
+
+class IndividualFeedbackAnalysisTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine("sqlite://")
+        Base.metadata.create_all(self.engine)
+        self.session = sessionmaker(bind=self.engine, autoflush=False)()
+        self.business = Business(name="individual-feedback-test")
+        self.session.add(self.business)
+        self.session.commit()
+
+    def tearDown(self):
+        self.session.close()
+        Base.metadata.drop_all(self.engine)
+        self.engine.dispose()
+
+    def test_submission_analyzes_individual_feedback_without_group_assignment(self):
+        feedback = create_feedback(
+            self.session,
+            FeedbackCreate(
+                customer_name="Customer",
+                message="The payment was deducted from my bank account, but the booking was never confirmed.",
+            ),
+            self.business.id,
+        )
+
+        stored = self.session.query(Feedback).filter_by(id=feedback.id).one()
+        action = self.session.query(Action).filter_by(feedback_id=feedback.id).one()
+        self.assertEqual(stored.sentiment, "Negative")
+        self.assertIsNotNone(stored.category)
+        self.assertIsNotNone(stored.severity_score)
+        self.assertIsNotNone(stored.priority_score)
+        self.assertIsNone(stored.similar_group_id)
+        self.assertIsNone(stored.matching_decision)
+        self.assertEqual(action.feedback_id, stored.id)
+
+    def test_submission_and_edit_store_neutral_request_classification(self):
+        feedback = create_feedback(
+            self.session,
+            FeedbackCreate(
+                customer_name="Customer",
+                message="The service was neither particularly good nor bad. The overall experience was average, and everything was acceptable.",
+            ),
+            self.business.id,
+        )
+        self.assertEqual(feedback.sentiment, "Neutral")
+        self.assertEqual(feedback.priority_score, 5.0)
+
+        updated = update_feedback(
+            self.session,
+            feedback,
+            FeedbackUpdate(message="The application works fine, but please add a dark mode option."),
+        )
+        self.assertEqual(updated.sentiment, "Neutral")
+        self.assertEqual(updated.sentiment_score, 0.0)
+        self.assertEqual(updated.priority_score, 5.0)
+
+    def test_response_context_contains_feedback_only_context(self):
+        feedback = Feedback(
+            business_id=self.business.id,
+            customer_name="Customer",
+            message="The sign-in page keeps timing out.",
+            status="new",
+        )
+        self.session.add(feedback)
+        self.session.flush()
+
+        context = ResponseContext.model_validate(get_context(self.session, feedback))
+        self.assertEqual(context.feedback_id, feedback.id)
+        self.assertEqual(context.message, feedback.message)
+        self.assertFalse(hasattr(context, "similar_complaint_count"))
+        self.assertIn(feedback.message, suggest_response(feedback, "professional"))
+
+    def test_generated_response_follows_selected_feedback_sentiment_and_priority(self):
+        cases = [
+            (
+                "Customer Negative",
+                "The application frequently crashes and loses data.",
+                "Negative",
+                8.2,
+                ("sorry", "crashes", "review your concern"),
+                ("thank you for the positive feedback",),
+            ),
+            (
+                "Customer Neutral",
+                "The application works fine, but please add a dark mode option.",
+                "Neutral",
+                5.0,
+                ("suggestion", "dark mode option"),
+                ("sorry", "apolog", "problem", "review your concern"),
+            ),
+            (
+                "Customer Positive",
+                "The application is excellent and works smoothly.",
+                "Positive",
+                1.2,
+                ("thank you", "excellent", "continue enjoying"),
+                ("sorry", "apolog", "problem", "review your concern"),
+            ),
+        ]
+        feedback_items = []
+        for customer_name, message, sentiment, priority_score, _, _ in cases:
+            item = Feedback(
+                business_id=self.business.id,
+                customer_name=customer_name,
+                message=message,
+                sentiment=sentiment,
+                priority_score=priority_score,
+                status="new",
+            )
+            self.session.add(item)
+            feedback_items.append(item)
+        self.session.flush()
+
+        for item, case in zip(feedback_items, cases):
+            _, message, sentiment, priority_score, required, forbidden = case
+            draft = create_draft(self.session, self.business.id, None, item, "professional")
+            self.assertEqual(draft.feedback_id, item.id)
+            self.assertEqual(item.sentiment, sentiment)
+            self.assertEqual(item.priority_score, priority_score)
+            content = draft.content.lower()
+            for phrase in required:
+                self.assertIn(phrase, content)
+            for phrase in forbidden:
+                self.assertNotIn(phrase, content)
+            self.assertIn(message.lower(), content)
+
+    def test_feedback_list_endpoint_returns_all_rows_and_new_rows(self):
+        for index in range(24):
+            self.session.add(Feedback(
+                business_id=self.business.id,
+                customer_name="Same Customer" if index < 2 else f"Customer {index}",
+                message=f"Feedback record {index}",
+                status="new",
+            ))
+        self.session.flush()
+        user = SimpleNamespace(business_id=self.business.id)
+
+        first_result = view_feedback(
+            search=None,
+            customer_email=None,
+            product_service=None,
+            category=None,
+            status_filter=None,
+            start_date=None,
+            end_date=None,
+            db=self.session,
+            current_user=user,
+        )
+        self.assertEqual(len(first_result), 24)
+        same_customer = [item for item in first_result if item.customer_name == "Same Customer"]
+        self.assertEqual(len(same_customer), 2)
+        self.assertNotEqual(same_customer[0].id, same_customer[1].id)
+
+        newest = Feedback(
+            business_id=self.business.id,
+            customer_name="Recently Added Customer",
+            message="Recently added feedback record",
+            status="new",
+        )
+        self.session.add(newest)
+        self.session.flush()
+        refreshed_result = view_feedback(
+            search=None,
+            customer_email=None,
+            product_service=None,
+            category=None,
+            status_filter=None,
+            start_date=None,
+            end_date=None,
+            db=self.session,
+            current_user=user,
+        )
+        self.assertEqual(len(refreshed_result), 25)
+        self.assertIn(newest.id, {item.id for item in refreshed_result})
+
+
+if __name__ == "__main__":
+    unittest.main()

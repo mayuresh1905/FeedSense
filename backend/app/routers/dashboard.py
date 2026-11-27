@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Action, Feedback, SimilarGroup, User
+from app.models import Action, Feedback, User
 from app.schemas.dashboard import DashboardSummary
 from app.security import get_current_user
 from app.schemas.action import ActionResponse, CalendarEventCreate
@@ -66,43 +66,28 @@ def delete_calendar_event(
 @router.get("/insight")
 def feed_sense_insight(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     business_id = current_user.business_id
-    group = db.query(SimilarGroup).filter(SimilarGroup.business_id == business_id).order_by(
-        SimilarGroup.occurrence_count.desc(), SimilarGroup.updated_at.desc(),
-    ).first()
     feedback = db.query(Feedback).filter(Feedback.business_id == business_id).order_by(
         Feedback.priority_score.desc(), Feedback.submitted_at.desc(),
     ).first()
-    if group and (feedback is None or (group.occurrence_count or 0) > 1):
-        return {
-            "type": "recurring_issue",
-            "title": group.title,
-            "description": f"{group.occurrence_count} related feedback items are grouped under this issue.",
-            "similar_group_id": group.id,
-            "feedback_id": None,
-        }
     if feedback:
         return {
             "type": "priority_feedback",
             "title": "Feedback to review",
             "description": feedback.message[:240],
-            "similar_group_id": feedback.similar_group_id,
             "feedback_id": feedback.id,
         }
-    return {"type": "empty", "title": None, "description": None, "similar_group_id": None, "feedback_id": None}
+    return {"type": "empty", "title": None, "description": None, "feedback_id": None}
 
 
 @router.get("/insight/feedback", response_model=list[FeedbackResponse])
 def insight_related_feedback(
-    similar_group_id: int | None = None,
     feedback_id: int | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(Feedback).filter(Feedback.business_id == current_user.business_id)
-    if similar_group_id is not None:
-        query = query.filter(Feedback.similar_group_id == similar_group_id)
-    elif feedback_id is not None:
+    if feedback_id is not None:
         query = query.filter(Feedback.id == feedback_id)
     else:
-        raise HTTPException(status_code=400, detail="Provide similar_group_id or feedback_id")
+        raise HTTPException(status_code=400, detail="Provide feedback_id")
     return query.order_by(Feedback.priority_score.desc(), Feedback.submitted_at.desc()).limit(50).all()

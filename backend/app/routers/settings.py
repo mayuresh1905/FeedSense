@@ -2,10 +2,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import BusinessSettings, SimilarGroup, User
+from app.models import BusinessSettings, User
 from app.schemas.settings import BusinessProfileUpdate, SettingsResponse, SettingsUpdate
 from app.security import get_current_user
-from app.services.analysis_service import _refresh_group_priorities
+from app.services.analysis_service import refresh_business_feedback_priorities
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -58,9 +58,7 @@ def update_settings(
     item = _settings(db, current_user.business_id)
     for key, value in data.model_dump(exclude_unset=True).items():
         setattr(item, key, value)
-    groups = db.query(SimilarGroup).filter(SimilarGroup.business_id == current_user.business_id).all()
-    for group in groups:
-        _refresh_group_priorities(db, group)
+    refresh_business_feedback_priorities(db, current_user.business_id)
     db.commit()
     db.refresh(item)
     return _response(current_user, item)

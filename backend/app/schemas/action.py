@@ -51,7 +51,6 @@ class ActionResponse(BaseModel):
 
     id: int
     feedback_id: int | None
-    similar_group_id: int | None
     title: str
     description: str | None
     assigned_to: int | None
@@ -63,7 +62,6 @@ class ActionResponse(BaseModel):
     category: str | None = None
     priority_score: float | None = None
     priority_label: str | None = None
-    similar_feedback_count: int = 0
     assignee_name: str | None = None
     progress_updates: list[ActionProgressResponse] = Field(default_factory=list)
     completed_at: datetime | None
