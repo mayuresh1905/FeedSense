@@ -1,7 +1,7 @@
 from datetime import date, datetime, time, timedelta, timezone
 
-from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy import exists, func, or_, text
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.database import engine
 from app.models import Action, ActionProgress, Business, BusinessSettings, Feedback, User
@@ -86,12 +86,39 @@ def ensure_individual_feedback_action(db: Session, feedback: Feedback) -> Action
     return item
 
 
-def ensure_feedback_actions(db: Session, business_id: int) -> None:
+def ensure_feedback_actions(
+    db: Session,
+    business_id: int,
+    *,
+    optimize_tracking: bool = False,
+) -> None:
     """Create one default individual Action for each feedback lacking one.
 
     Legacy Actions without a direct feedback link are left untouched. The per-business lock and feedback
     row locks make repeated and concurrent Action-page loads idempotent.
     """
+    # Most list/summary requests find that every feedback already has its
+    # individual Action. Detect that unchanged state with one non-locking
+    # query, and take the existing locking path only when reconciliation is
+    # actually needed. The locked path rechecks state before creating rows.
+    missing_feedback_action = db.query(Feedback.id).filter(
+        Feedback.business_id == business_id,
+        ~db.query(Action.id).filter(
+            Action.business_id == business_id,
+            Action.feedback_id == Feedback.id,
+        ).exists(),
+    ).exists()
+    duplicate_direct_actions = db.query(Action.feedback_id).filter(
+        Action.business_id == business_id,
+        Action.feedback_id.isnot(None),
+    ).group_by(Action.feedback_id).having(func.count(Action.id) > 1).exists()
+    reconciliation_needed = db.query(Business.id).filter(
+        Business.id == business_id,
+        or_(missing_feedback_action, duplicate_direct_actions),
+    ).first()
+    if reconciliation_needed is None:
+        return
+
     if db.bind is not None and db.bind.dialect.name == "mysql":
         lock_name = f"feedsense:ensure_feedback_actions:{business_id}"
         with engine.connect() as lock_connection:
@@ -101,26 +128,45 @@ def ensure_feedback_actions(db: Session, business_id: int) -> None:
             if acquired != 1:
                 raise TimeoutError(f"Could not acquire individual Action lock for business {business_id}")
             try:
-                _ensure_feedback_actions_locked(db, business_id)
+                _ensure_feedback_actions_locked(db, business_id, optimize_tracking=optimize_tracking)
             finally:
                 lock_connection.execute(
                     text("SELECT RELEASE_LOCK(:lock_name)"), {"lock_name": lock_name},
                 )
                 lock_connection.commit()
         return
-    _ensure_feedback_actions_locked(db, business_id)
+    _ensure_feedback_actions_locked(db, business_id, optimize_tracking=optimize_tracking)
 
 
-def _ensure_feedback_actions_locked(db: Session, business_id: int) -> None:
-    business = db.query(Business).filter(
-        Business.id == business_id,
-    ).with_for_update().first()
-    if business is None:
-        return
+def _ensure_feedback_actions_locked(
+    db: Session,
+    business_id: int,
+    *,
+    optimize_tracking: bool = False,
+) -> None:
+    if optimize_tracking:
+        # One locking read preserves the Business and Feedback row locks while
+        # avoiding a separate SELECT for the business and feedback rows.
+        business_feedback_rows = db.query(Business.id, Feedback).outerjoin(
+            Feedback,
+            Feedback.business_id == Business.id,
+        ).filter(
+            Business.id == business_id,
+        ).order_by(Feedback.id.asc()).with_for_update().all()
+        if not business_feedback_rows:
+            return
+        feedback_items = [feedback for _, feedback in business_feedback_rows if feedback is not None]
+    else:
+        business = db.query(Business).filter(
+            Business.id == business_id,
+        ).with_for_update().first()
+        if business is None:
+            return
 
-    feedback_items = db.query(Feedback).filter(
-        Feedback.business_id == business_id,
-    ).order_by(Feedback.id.asc()).with_for_update().all()
+        feedback_items = db.query(Feedback).filter(
+            Feedback.business_id == business_id,
+        ).order_by(Feedback.id.asc()).with_for_update().all()
+
     existing_action_links = db.query(Action.feedback_id).filter(
         Action.business_id == business_id,
         Action.feedback_id.isnot(None),
@@ -155,24 +201,42 @@ def _ensure_feedback_actions_locked(db: Session, business_id: int) -> None:
 
 
 def list_actions(db: Session, business_id: int, tracked_only: bool = False) -> list[Action]:
-    ensure_feedback_actions(db, business_id)
+    ensure_feedback_actions(db, business_id, optimize_tracking=True)
     query = db.query(Action).filter(
         Action.business_id == business_id,
         Action.feedback_id.isnot(None),
+    )
+    query = query.options(
+        joinedload(Action.feedback),
+        joinedload(Action.assignee),
+        selectinload(Action.progress_updates),
     )
     if tracked_only:
         query = query.filter(Action.is_calendar_event.is_(False))
     return query.order_by(Action.created_at.desc()).all()
 
 
-def serialize_action_response(db: Session, item: Action) -> dict:
+def serialize_action_response(
+    db: Session,
+    item: Action,
+    *,
+    feedback_relationship_loaded: bool = False,
+) -> dict:
     """Serialize an individual feedback Action using that feedback's live priority."""
     if item.feedback_id is None:
         raise ValueError("Action Tracking requires an individual feedback link")
     payload = ActionTrackingResponse.model_validate(item).model_dump()
     payload["feedback_count"] = 1
+    related_feedback = item.feedback if feedback_relationship_loaded else None
     priority_feedback = None
-    if item.feedback_id is not None:
+    if feedback_relationship_loaded:
+        if (
+            related_feedback is not None
+            and related_feedback.business_id == item.business_id
+            and related_feedback.priority_score is not None
+        ):
+            priority_feedback = related_feedback
+    elif item.feedback_id is not None:
         priority_feedback = db.query(Feedback).filter(
             Feedback.id == item.feedback_id,
             Feedback.business_id == item.business_id,
@@ -185,10 +249,17 @@ def serialize_action_response(db: Session, item: Action) -> dict:
     if payload["priority_score"] is not None:
         return payload
     if item.feedback_id is not None:
-        feedback_score = db.query(Feedback.priority_score).filter(
-            Feedback.id == item.feedback_id,
-            Feedback.business_id == item.business_id,
-        ).scalar()
+        if feedback_relationship_loaded:
+            feedback_score = (
+                related_feedback.priority_score
+                if related_feedback is not None and related_feedback.business_id == item.business_id
+                else None
+            )
+        else:
+            feedback_score = db.query(Feedback.priority_score).filter(
+                Feedback.id == item.feedback_id,
+                Feedback.business_id == item.business_id,
+            ).scalar()
         if feedback_score is not None:
             payload["priority_score"] = feedback_score
             if item.priority_override is None:
@@ -197,8 +268,16 @@ def serialize_action_response(db: Session, item: Action) -> dict:
     return payload
 
 
-def action_summary(db: Session, business_id: int) -> dict:
-    ensure_feedback_actions(db, business_id)
+def serialize_action_tracking_responses(db: Session, items: list[Action]) -> list[dict]:
+    """Serialize the Action Tracking list using its eager-loaded relationships."""
+    return [
+        serialize_action_response(db, item, feedback_relationship_loaded=True)
+        for item in items
+    ]
+
+
+def action_summary(db: Session, business_id: int, *, optimize_tracking: bool = False) -> dict:
+    ensure_feedback_actions(db, business_id, optimize_tracking=optimize_tracking)
     rows = db.query(Feedback.id, Action.status).join(
         Action,
         (Action.feedback_id == Feedback.id) & (Action.business_id == Feedback.business_id),
@@ -223,20 +302,19 @@ def action_summary(db: Session, business_id: int) -> dict:
 
 
 def deadline_notifications(db: Session, business_id: int) -> list[dict]:
-    settings = db.query(BusinessSettings).filter(
-        BusinessSettings.business_id == business_id,
-    ).first()
-    if settings is None or not settings.notify_action_deadline:
-        return []
-
     due_date = date.today() + timedelta(days=1)
     start = datetime.combine(due_date, time.min)
     end = start + timedelta(days=1)
+    notifications_enabled = exists().where(
+        BusinessSettings.business_id == business_id,
+        BusinessSettings.notify_action_deadline.is_(True),
+    )
     actions = db.query(Action).filter(
         Action.business_id == business_id,
         Action.is_calendar_event.is_(False),
         Action.deadline >= start,
         Action.deadline < end,
+        notifications_enabled,
     ).order_by(Action.deadline.asc(), Action.id.asc()).all()
     return [{
         "action_id": item.id,
@@ -357,6 +435,10 @@ def calendar_events(db: Session, business_id: int, start, end) -> list[Action]:
         Action.is_calendar_event.is_(True),
         Action.deadline >= start,
         Action.deadline < end,
+    ).options(
+        joinedload(Action.feedback),
+        joinedload(Action.assignee),
+        selectinload(Action.progress_updates),
     )
     return query.order_by(Action.deadline.asc()).all()
 

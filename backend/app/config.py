@@ -1,5 +1,6 @@
 import os
-from urllib.parse import quote_plus
+
+from sqlalchemy.engine import URL
 
 from dotenv import load_dotenv
 
@@ -12,6 +13,8 @@ DB_PORT = os.getenv("DB_PORT", "3306")
 DB_USER = os.getenv("DB_USER", "root")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
 DB_NAME = os.getenv("DB_NAME", "feedsense")
+DB_TLS = os.getenv("DB_TLS", "false").strip().lower() == "true"
+DB_SSL_CA = os.getenv("DB_SSL_CA", "").strip() or None
 
 SECRET_KEY = os.getenv("SECRET_KEY", "feedsense-dev-secret-change-me")
 if APP_ENV in {"prod", "production"}:
@@ -42,7 +45,37 @@ GOOGLE_REDIRECT_URI = os.getenv(
 GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv("GOOGLE_TOKEN_ENCRYPTION_KEY", "")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 
-DATABASE_URL = (
-    f"mysql+pymysql://{quote_plus(DB_USER)}:{quote_plus(DB_PASSWORD)}"
-    f"@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-)
+def build_database_url(
+    host: str,
+    port: str,
+    username: str,
+    password: str,
+    database: str,
+) -> URL:
+    """Build a SQLAlchemy URL without interpolating credentials into a string."""
+    return URL.create(
+        "mysql+pymysql",
+        username=username,
+        password=password,
+        host=host,
+        port=int(port),
+        database=database,
+    )
+
+
+def build_database_connect_args(tls_enabled: bool, ssl_ca: str | None) -> dict:
+    """Return PyMySQL TLS settings, or no driver options for local MySQL."""
+    if not tls_enabled:
+        return {}
+
+    connect_args = {
+        "ssl_verify_cert": True,
+        "ssl_verify_identity": True,
+    }
+    if ssl_ca:
+        connect_args["ssl_ca"] = ssl_ca
+    return connect_args
+
+
+DATABASE_URL = build_database_url(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
+DATABASE_CONNECT_ARGS = build_database_connect_args(DB_TLS, DB_SSL_CA)

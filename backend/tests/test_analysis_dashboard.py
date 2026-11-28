@@ -4,11 +4,11 @@ import unittest
 from datetime import date, datetime, time, timedelta
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models import Business, Feedback
+from app.models import Action, Business, Feedback
 from app.schemas.analysis import AnalysisDashboard
 from app.services.analytics_service import (
     _cached_priority_sentiment,
@@ -16,6 +16,7 @@ from app.services.analytics_service import (
     priority_classification_for_feedback,
     priority_dashboard,
 )
+from app.services.dashboard_service import get_dashboard_summary
 from app.routers.analysis import get_priority_dashboard
 from types import SimpleNamespace
 
@@ -88,6 +89,76 @@ class AnalysisDashboardTests(unittest.TestCase):
             self.session.flush()
             refreshed = analysis_dashboard(self.session, 1, today, today, all_records=False)
             self.assertEqual(refreshed["low_priority_issues"], expected["low_priority_count"] + 1)
+
+    def test_analysis_dashboard_avoids_reloading_feedback_for_priority_counts(self):
+        today = date.today()
+        for index, (sentiment, score) in enumerate((
+            ("Negative", 8.0), ("Neutral", 5.0), ("Positive", 2.0), ("Negative", None),
+        )):
+            self.add_feedback(
+                submitted_on=today,
+                score=score,
+                sentiment=sentiment,
+                category=f"Category {index % 2}",
+            )
+
+        def sentiment_result(message):
+            return {"label": message.split()[0], "score": 0.0}
+
+        statements = [0]
+
+        def count_statement(*_args):
+            statements[0] += 1
+
+        event.listen(self.engine, "before_cursor_execute", count_statement)
+        try:
+            with patch("app.services.analytics_service.analyze_sentiment", side_effect=sentiment_result):
+                result = analysis_dashboard(self.session, 1, today, today, all_records=False)
+        finally:
+            event.remove(self.engine, "before_cursor_execute", count_statement)
+
+        self.assertEqual(result["total_feedback"], 4)
+        self.assertEqual(result["negative_feedback"], 1)
+        self.assertEqual(result["high_priority_issues"], 1)
+        self.assertEqual(result["low_priority_issues"], 1)
+        self.assertLessEqual(statements[0], 6)
+
+    def test_dashboard_summary_reads_feedback_once_and_preserves_counts(self):
+        today = date.today()
+        entries = (("Negative", 8.0), ("Neutral", 5.0), ("Positive", 2.0))
+        for index, (sentiment, score) in enumerate(entries):
+            feedback = self.add_feedback(
+                submitted_on=today,
+                score=score,
+                sentiment=sentiment,
+            )
+            self.session.add(Action(
+                business_id=1,
+                feedback_id=feedback.id,
+                title=f"Action {index}",
+                status=("resolved" if index == 2 else "open"),
+            ))
+        self.session.commit()
+
+        def sentiment_result(message):
+            return {"label": message.split()[0], "score": 0.0}
+
+        statements = [0]
+
+        def count_statement(*_args):
+            statements[0] += 1
+
+        event.listen(self.engine, "before_cursor_execute", count_statement)
+        try:
+            with patch("app.services.analytics_service.analyze_sentiment", side_effect=sentiment_result):
+                result = get_dashboard_summary(self.session, 1)
+        finally:
+            event.remove(self.engine, "before_cursor_execute", count_statement)
+
+        self.assertEqual(result.new_feedback_count, 3)
+        self.assertEqual(result.high_priority_issues_count, 1)
+        self.assertEqual(result.resolved_issues_count, 1)
+        self.assertEqual(statements[0], 3)
 
     def test_seven_day_trend_has_exact_dates_and_zero_filled_days(self):
         end = date(2026, 11, 26)
@@ -197,6 +268,38 @@ class AnalysisDashboardTests(unittest.TestCase):
         )
         self.assertEqual([item["score"] for item in results], [8.0, 10.0, 7.0, 3.0, 9.0, 2.0])
         self.assertEqual(len({item["id"] for item in results}), len(inserted))
+
+    def test_priority_page_uses_one_feedback_query_for_grouped_results(self):
+        today = date(2026, 11, 26)
+        for index, sentiment in enumerate(("Negative", "Neutral", "Positive")):
+            self.add_feedback(
+                submitted_on=today,
+                score=8.0 - index,
+                sentiment=sentiment,
+            )
+        statement_count = [0]
+
+        def count_statement(*_args):
+            statement_count[0] += 1
+
+        event.listen(self.engine, "before_cursor_execute", count_statement)
+        try:
+            result = priority_dashboard(
+                self.session,
+                1,
+                today,
+                today,
+                page=1,
+                page_size=5,
+                all_records=False,
+                group_by_sentiment=True,
+            )
+        finally:
+            event.remove(self.engine, "before_cursor_execute", count_statement)
+
+        self.assertEqual(statement_count[0], 1)
+        self.assertEqual([item["sentiment"] for item in result["items"]], ["Negative", "Neutral", "Positive"])
+        self.assertEqual(result["total_feedback_analyzed"], 3)
 
     def test_priority_classification_maps_sentiment_consistently(self):
         cases = (

@@ -139,3 +139,22 @@ def list_drafts(db: Session, business_id: int, feedback_id: int) -> list[Respons
         ResponseDraft.business_id == business_id,
         ResponseDraft.feedback_id == feedback_id,
     ).order_by(ResponseDraft.created_at.desc()).all()
+
+
+def list_drafts_for_feedback(
+    db: Session,
+    business_id: int,
+    feedback_id: int,
+) -> list[ResponseDraft] | None:
+    """Load a feedback's drafts while preserving the endpoint's 404 distinction."""
+    rows = db.query(Feedback.id, ResponseDraft).outerjoin(
+        ResponseDraft,
+        (ResponseDraft.business_id == Feedback.business_id)
+        & (ResponseDraft.feedback_id == Feedback.id),
+    ).filter(
+        Feedback.id == feedback_id,
+        Feedback.business_id == business_id,
+    ).order_by(ResponseDraft.created_at.desc()).all()
+    if not rows:
+        return None
+    return [draft for _, draft in rows if draft is not None]

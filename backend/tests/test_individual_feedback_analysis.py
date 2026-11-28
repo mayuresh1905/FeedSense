@@ -3,16 +3,18 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from sqlalchemy import create_engine
+from fastapi import HTTPException
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models import Action, Business, Feedback
+from app.models import Action, Business, Feedback, ResponseDraft
 from app.routers.feedback import view_feedback
+from app.routers.responses import list_responses
 from app.schemas.feedback import FeedbackCreate, FeedbackUpdate
 from app.schemas.response import ResponseContext
 from app.services.feedback_service import create_feedback, update_feedback
-from app.services.response_service import create_draft, get_context, suggest_response
+from app.services.response_service import create_draft, get_context, list_drafts_for_feedback, suggest_response
 
 
 class IndividualFeedbackAnalysisTests(unittest.TestCase):
@@ -85,6 +87,59 @@ class IndividualFeedbackAnalysisTests(unittest.TestCase):
         self.assertEqual(context.message, feedback.message)
         self.assertFalse(hasattr(context, "similar_complaint_count"))
         self.assertIn(feedback.message, suggest_response(feedback, "professional"))
+
+    def test_response_draft_list_uses_one_query_and_preserves_missing_feedback_404_signal(self):
+        feedback = Feedback(
+            business_id=self.business.id,
+            customer_name="Draft list customer",
+            message="The service was helpful.",
+            status="new",
+        )
+        self.session.add(feedback)
+        self.session.flush()
+        feedback_id = feedback.id
+        business_id = self.business.id
+        empty_feedback = Feedback(
+            business_id=business_id,
+            customer_name="No drafts customer",
+            message="No response has been drafted.",
+            status="new",
+        )
+        self.session.add(empty_feedback)
+        self.session.flush()
+        empty_feedback_id = empty_feedback.id
+        drafts = [
+            ResponseDraft(
+                business_id=business_id,
+                feedback_id=feedback_id,
+                tone="professional",
+                content=f"Draft {index}",
+                status="draft",
+            )
+            for index in range(2)
+        ]
+        self.session.add_all(drafts)
+        self.session.commit()
+        statement_count = [0]
+
+        def count_statement(*_args):
+            statement_count[0] += 1
+
+        event.listen(self.engine, "before_cursor_execute", count_statement)
+        try:
+            result = list_drafts_for_feedback(self.session, business_id, feedback_id)
+        finally:
+            event.remove(self.engine, "before_cursor_execute", count_statement)
+
+        self.assertEqual(statement_count[0], 1)
+        self.assertEqual({draft.id for draft in result}, {draft.id for draft in drafts})
+        self.assertEqual(list_drafts_for_feedback(self.session, business_id, empty_feedback_id), [])
+        self.assertIsNone(list_drafts_for_feedback(self.session, business_id, 999999))
+        api_drafts = list_responses(feedback_id, self.session, SimpleNamespace(business_id=business_id))
+        self.assertEqual({draft.id for draft in api_drafts}, {draft.id for draft in drafts})
+        with self.assertRaises(HTTPException) as error:
+            list_responses(999999, self.session, SimpleNamespace(business_id=business_id))
+        self.assertEqual(error.exception.status_code, 404)
 
     def test_generated_response_follows_selected_feedback_sentiment_and_priority(self):
         cases = [

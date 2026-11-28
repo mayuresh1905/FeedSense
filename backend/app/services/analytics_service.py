@@ -30,6 +30,28 @@ def priority_classification_for_feedback(message: str) -> dict[str, str]:
     return {"sentiment": sentiment, "priority": priority}
 
 
+def _priority_counts_from_messages(messages) -> tuple[int, int, int]:
+    high = medium = low = 0
+    for (message,) in messages:
+        sentiment = priority_classification_for_feedback(message or "")["sentiment"]
+        if sentiment == "Negative":
+            high += 1
+        elif sentiment == "Neutral":
+            medium += 1
+        else:
+            low += 1
+    return high, medium, low
+
+
+def priority_counts_for_business(db: Session, business_id: int) -> tuple[int, int, int]:
+    """Return current priority counts without loading a priority table page."""
+    messages = db.query(Feedback.message).filter(
+        Feedback.business_id == business_id,
+        Feedback.priority_score.isnot(None),
+    ).all()
+    return _priority_counts_from_messages(messages)
+
+
 def _bounds(start_date: date | None, end_date: date | None) -> tuple[date, date]:
     end = end_date or date.today()
     start = start_date or (end - timedelta(days=6))
@@ -51,61 +73,85 @@ def _all_feedback_bounds(db: Session, business_id: int) -> tuple[date, date]:
 def analysis_dashboard(db: Session, business_id: int, start_date: date | None, end_date: date | None,
                        all_records: bool = False) -> dict:
     start, end = _all_feedback_bounds(db, business_id) if all_records else _bounds(start_date, end_date)
-    business_total = db.query(Feedback).filter(Feedback.business_id == business_id).count()
     base = db.query(Feedback).filter(Feedback.business_id == business_id)
     if not all_records:
         base = base.filter(
             Feedback.submitted_at >= datetime.combine(start, time.min),
             Feedback.submitted_at < datetime.combine(end + timedelta(days=1), time.min),
         )
-    total = base.count()
-    priority_results = priority_dashboard(
-        db, business_id, start, end, page=1, page_size=5, all_records=all_records,
-    )
-    # Keep the Analysis summary aligned with the Priority Score page's current
-    # read-time classification and analyzed-record scope.
-    negative = priority_results["high_priority_count"]
-    high_priority = negative
-    low_priority = priority_results["low_priority_count"]
+    # Read the period's feedback once for sentiment totals and the matching
+    # analyzed-record priority counts instead of issuing separate count and
+    # classification scans.
+    sentiment_rows = base.with_entities(
+        Feedback.id, Feedback.message, Feedback.priority_score, Feedback.submitted_at,
+    ).all()
+    total = len(sentiment_rows)
+    business_total = total if all_records else db.query(func.count(Feedback.id)).filter(
+        Feedback.business_id == business_id,
+    ).scalar()
+
+    sentiment_counts: dict[str, int] = {}
+    high_priority = low_priority = 0
+    for _, message, score, _ in sentiment_rows:
+        result = priority_classification_for_feedback(message or "")
+        label = result["sentiment"]
+        sentiment_counts[label] = sentiment_counts.get(label, 0) + 1
+        if score is not None:
+            if label == "Negative":
+                high_priority += 1
+            elif label == "Positive":
+                low_priority += 1
+    # Analysis' Negative count intentionally mirrors the analyzed High count.
+    negative = high_priority
     open_actions = db.query(Action).filter(
         Action.business_id == business_id,
         Action.feedback_id.isnot(None),
         Action.status.notin_(("completed", "resolved")),
     ).count()
 
-    sentiment_rows = base.with_entities(Feedback.id, Feedback.message).all()
     category_rows = base.with_entities(Feedback.category, func.count(Feedback.id)).group_by(Feedback.category).all()
-    sentiment_counts: dict[str, int] = {}
-    for _, message in sentiment_rows:
-        label = priority_classification_for_feedback(message or "")["sentiment"]
-        sentiment_counts[label] = sentiment_counts.get(label, 0) + 1
     category_counts = {label or "Uncategorized": int(count) for label, count in category_rows}
 
     trend_end = date.today() if all_records else end
     trend_start = trend_end - timedelta(days=6)
-    trend_query = db.query(Feedback).filter(
-        Feedback.business_id == business_id,
-        Feedback.submitted_at >= datetime.combine(trend_start, time.min),
-        Feedback.submitted_at < datetime.combine(trend_end + timedelta(days=1), time.min),
-    )
-    feedback_rows = trend_query.order_by(Feedback.submitted_at.asc()).all()
-    trend_sentiments = {
-        row.id: priority_classification_for_feedback(row.message or "")["sentiment"]
-        for row in feedback_rows
+    if start <= trend_start and end >= trend_end:
+        trend_rows = [(feedback_id, message, submitted_at) for feedback_id, message, _, submitted_at in sentiment_rows]
+    else:
+        trend_rows = db.query(Feedback.id, Feedback.message, Feedback.submitted_at).filter(
+            Feedback.business_id == business_id,
+            Feedback.submitted_at >= datetime.combine(trend_start, time.min),
+            Feedback.submitted_at < datetime.combine(trend_end + timedelta(days=1), time.min),
+        ).order_by(Feedback.submitted_at.asc()).all()
+    trend_counts = {
+        trend_start + timedelta(days=offset): {"positive": 0, "neutral": 0, "negative": 0}
+        for offset in range(7)
     }
+    for _, message, submitted_at in trend_rows:
+        if submitted_at is None:
+            continue
+        day = submitted_at.date()
+        if day not in trend_counts:
+            continue
+        sentiment = priority_classification_for_feedback(message or "")["sentiment"].lower()
+        trend_counts[day][sentiment] += 1
     trend = []
     for offset in range(7):
         day = trend_start + timedelta(days=offset)
-        daily = [row for row in feedback_rows if row.submitted_at and row.submitted_at.date() == day]
-        trend.append({
-            "date": day,
-            "positive": sum(trend_sentiments[row.id] == "Positive" for row in daily),
-            "neutral": sum(trend_sentiments[row.id] == "Neutral" for row in daily),
-            "negative": sum(trend_sentiments[row.id] == "Negative" for row in daily),
-        })
+        trend.append({"date": day, **trend_counts[day]})
 
-    top_priority_issues = priority_results["items"]
-
+    priority_items = base.filter(Feedback.priority_score.isnot(None)).order_by(
+        Feedback.priority_score.desc(), Feedback.submitted_at.desc(),
+    ).limit(5).all()
+    top_priority_issues = [{
+        "id": item.id,
+        "customer_name": item.customer_name,
+        "summary": item.message[:180],
+        "category": item.category,
+        "sentiment": (classification := priority_classification_for_feedback(item.message or ""))["sentiment"],
+        "score": item.priority_score,
+        "severity_score": item.severity_score,
+        "priority": classification["priority"].lower(),
+    } for item in priority_items]
     insights = []
     if total:
         insights.append(f"{negative} of {total} feedback items in this period are negative.")
@@ -144,9 +190,25 @@ def priority_dashboard(db: Session, business_id: int, start_date: date | None, e
             Feedback.submitted_at >= datetime.combine(start, time.min),
             Feedback.submitted_at < datetime.combine(end + timedelta(days=1), time.min),
         )
+    if group_by_sentiment:
+        # The grouped Priority page needs all rows to preserve sentiment order,
+        # but only these display fields. Reuse this projection for both
+        # classification and page construction instead of fetching messages
+        # once for counts and then loading every full Feedback row again.
+        classification_rows = query.with_entities(
+            Feedback.id,
+            Feedback.message,
+            Feedback.created_at,
+            Feedback.customer_name,
+            Feedback.category,
+            Feedback.priority_score,
+            Feedback.severity_score,
+        ).order_by(Feedback.created_at.asc(), Feedback.id.asc()).all()
+    else:
+        classification_rows = query.with_entities(Feedback.id, Feedback.message).all()
     classifications = {
-        feedback_id: priority_classification_for_feedback(message or "")
-        for feedback_id, message in query.with_entities(Feedback.id, Feedback.message).all()
+        row.id: priority_classification_for_feedback(row.message or "")
+        for row in classification_rows
     }
     high = sum(result["sentiment"] == "Negative" for result in classifications.values())
     medium = sum(result["sentiment"] == "Neutral" for result in classifications.values())
@@ -155,7 +217,7 @@ def priority_dashboard(db: Session, business_id: int, start_date: date | None, e
     sentiment_order = {"Negative": 0, "Neutral": 1, "Positive": 2}
 
     if group_by_sentiment:
-        ordered_items = query.order_by(Feedback.created_at.asc(), Feedback.id.asc()).all()
+        ordered_items = classification_rows
         ordered_items.sort(key=lambda item: sentiment_order[classifications[item.id]["sentiment"]])
         offset = (page - 1) * page_size
         items = ordered_items[offset:offset + page_size]

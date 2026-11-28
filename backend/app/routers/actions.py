@@ -37,7 +37,7 @@ def view_actions(
     if search:
         needle = search.strip().lower()
         items = [item for item in items if needle in item.title.lower() or needle in (item.description or "").lower()]
-    return [action_service.serialize_action_response(db, item) for item in items]
+    return action_service.serialize_action_tracking_responses(db, items)
 
 
 @router.get("/search")
@@ -58,7 +58,7 @@ def search_actions(
     total = len(items)
     start = (page - 1) * page_size
     return {
-        "items": [action_service.serialize_action_response(db, item) for item in items[start:start + page_size]],
+        "items": action_service.serialize_action_tracking_responses(db, items[start:start + page_size]),
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -67,7 +67,7 @@ def search_actions(
 
 @router.get("/summary")
 def action_summary(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    return action_service.action_summary(db, current_user.business_id)
+    return action_service.action_summary(db, current_user.business_id, optimize_tracking=True)
 
 
 @router.get("/deadline-notifications")

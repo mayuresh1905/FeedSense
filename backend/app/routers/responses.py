@@ -37,8 +37,10 @@ def generate(
 
 @router.get("/", response_model=list[ResponseDraftResponse])
 def list_responses(feedback_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    _feedback(db, feedback_id, current_user)
-    return response_service.list_drafts(db, current_user.business_id, feedback_id)
+    drafts = response_service.list_drafts_for_feedback(db, current_user.business_id, feedback_id)
+    if drafts is None:
+        raise HTTPException(status_code=404, detail="Feedback not found")
+    return drafts
 
 
 @router.post("/regenerate", response_model=ResponseDraftResponse)
