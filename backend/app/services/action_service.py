@@ -204,7 +204,14 @@ def list_actions(db: Session, business_id: int, tracked_only: bool = False) -> l
     ensure_feedback_actions(db, business_id, optimize_tracking=True)
     query = db.query(Action).filter(
         Action.business_id == business_id,
-        Action.feedback_id.isnot(None),
+        or_(
+            Action.feedback_id.isnot(None),
+            (
+                Action.feedback_id.is_(None)
+                & Action.similar_group_id.is_(None)
+                & Action.is_calendar_event.is_(False)
+            ),
+        ),
     )
     query = query.options(
         joinedload(Action.feedback),
@@ -222,11 +229,9 @@ def serialize_action_response(
     *,
     feedback_relationship_loaded: bool = False,
 ) -> dict:
-    """Serialize an individual feedback Action using that feedback's live priority."""
-    if item.feedback_id is None:
-        raise ValueError("Action Tracking requires an individual feedback link")
+    """Serialize a tracked Action, using linked feedback priority when available."""
     payload = ActionTrackingResponse.model_validate(item).model_dump()
-    payload["feedback_count"] = 1
+    payload["feedback_count"] = 1 if item.feedback_id is not None else 0
     related_feedback = item.feedback if feedback_relationship_loaded else None
     priority_feedback = None
     if feedback_relationship_loaded:
@@ -276,7 +281,13 @@ def serialize_action_tracking_responses(db: Session, items: list[Action]) -> lis
     ]
 
 
-def action_summary(db: Session, business_id: int, *, optimize_tracking: bool = False) -> dict:
+def action_summary(
+    db: Session,
+    business_id: int,
+    *,
+    optimize_tracking: bool = False,
+    include_standalone: bool = False,
+) -> dict:
     ensure_feedback_actions(db, business_id, optimize_tracking=optimize_tracking)
     rows = db.query(Feedback.id, Action.status).join(
         Action,
@@ -293,11 +304,23 @@ def action_summary(db: Session, business_id: int, *, optimize_tracking: bool = F
         if existing_status is not None and existing_status != normalized_status:
             raise ValueError(f"Feedback {feedback_id} has multiple individual Action statuses")
         status_by_feedback[feedback_id] = normalized_status
+    action_statuses = list(status_by_feedback.values())
+    if include_standalone:
+        standalone_rows = db.query(Action.id, Action.status).filter(
+            Action.business_id == business_id,
+            Action.feedback_id.is_(None),
+            Action.similar_group_id.is_(None),
+            Action.is_calendar_event.is_(False),
+        ).all()
+        action_statuses.extend(
+            (action_status or "").lower().replace(" ", "_")
+            for _, action_status in standalone_rows
+        )
     return {
-        "total_actions": len(status_by_feedback),
-        "pending": sum(status in {"open", "pending"} for status in status_by_feedback.values()),
-        "in_progress": sum(status == "in_progress" for status in status_by_feedback.values()),
-        "resolved": sum(status in {"resolved", "completed"} for status in status_by_feedback.values()),
+        "total_actions": len(action_statuses),
+        "pending": sum(status in {"open", "pending"} for status in action_statuses),
+        "in_progress": sum(status == "in_progress" for status in action_statuses),
+        "resolved": sum(status in {"resolved", "completed"} for status in action_statuses),
     }
 
 
@@ -327,8 +350,19 @@ def get_action(db: Session, action_id: int, business_id: int) -> Action | None:
     return db.query(Action).filter(
         Action.id == action_id,
         Action.business_id == business_id,
-        Action.feedback_id.isnot(None),
+        or_(
+            Action.feedback_id.isnot(None),
+            (Action.feedback_id.is_(None) & Action.similar_group_id.is_(None)),
+        ),
         Action.is_calendar_event.is_(False),
+    ).first()
+
+
+def get_calendar_event(db: Session, action_id: int, business_id: int) -> Action | None:
+    return db.query(Action).filter(
+        Action.id == action_id,
+        Action.business_id == business_id,
+        Action.is_calendar_event.is_(True),
     ).first()
 
 
@@ -340,8 +374,6 @@ def update_action(db: Session, item: Action, data: ActionUpdate, business_id: in
     else:
         status_value = status_value.strip().lower().replace(" ", "_")
         updates["status"] = status_value
-    if "feedback_id" in updates and updates["feedback_id"] is None:
-        raise ValueError("Action must remain linked to its individual feedback")
     next_feedback_id = updates.get("feedback_id", item.feedback_id)
     if next_feedback_id is not None:
         feedback = db.query(Feedback).filter(

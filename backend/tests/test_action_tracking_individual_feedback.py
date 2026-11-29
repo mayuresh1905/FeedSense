@@ -4,14 +4,19 @@ import unittest
 from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from app.database import Base
+from app.database import Base, get_db
 from app.models import Action, ActionProgress, Business, BusinessSettings, Feedback, SimilarGroup, User
-from app.schemas.action import ActionCreate, ActionUpdate
-from app.services.action_service import action_summary, calendar_events, create_action, deadline_notifications, ensure_feedback_actions, get_action, list_actions, serialize_action_response, update_action
-from app.routers.actions import view_actions
+from app.routers.actions import router as actions_router, view_actions
+from app.security import get_current_user
+from app.schemas.action import ActionCreate, ActionUpdate, CalendarEventCreate
+from app.services.action_service import action_summary, calendar_events, create_action, create_calendar_event, deadline_notifications, ensure_feedback_actions, get_action, get_calendar_event, list_actions, serialize_action_response, update_action
+from app.routers.dashboard import calendar_for_date, calendar_for_month, delete_calendar_event
 
 
 class IndividualFeedbackActionTests(unittest.TestCase):
@@ -145,6 +150,46 @@ class IndividualFeedbackActionTests(unittest.TestCase):
         settings.notify_action_deadline = False
         self.session.commit()
         self.assertEqual(deadline_notifications(self.session, 1), [])
+
+    def test_calendar_month_retrieval_and_delete_use_calendar_event_ids(self):
+        selected_date = date(2026, 11, 26)
+        current_user = SimpleNamespace(business_id=1)
+        first = create_calendar_event(
+            self.session,
+            1,
+            CalendarEventCreate(title="First event", date=selected_date),
+        )
+        second = create_calendar_event(
+            self.session,
+            1,
+            CalendarEventCreate(title="Second event", date=selected_date),
+        )
+        other_date = create_calendar_event(
+            self.session,
+            1,
+            CalendarEventCreate(title="Other date event", date=date(2026, 11, 27)),
+        )
+
+        todays_actions = calendar_for_date(selected_date, self.session, current_user)
+        month_events = calendar_for_month(2026, 11, self.session, current_user)
+        self.assertEqual({item.id for item in todays_actions}, {first.id, second.id})
+        self.assertEqual({item.id for item in month_events}, {first.id, second.id, other_date.id})
+        self.assertIsNotNone(get_calendar_event(self.session, first.id, 1))
+        self.assertIsNone(get_calendar_event(self.session, first.id, 2))
+
+        delete_calendar_event(first.id, self.session, current_user)
+        remaining_same_date = calendar_for_date(selected_date, self.session, current_user)
+        remaining_month = calendar_for_month(2026, 11, self.session, current_user)
+        self.assertEqual([item.id for item in remaining_same_date], [second.id])
+        self.assertEqual({item.id for item in remaining_month}, {second.id, other_date.id})
+        self.assertIsNotNone(self.session.query(Action).filter(Action.id == self.legacy_action.id).first())
+
+        delete_calendar_event(second.id, self.session, current_user)
+        self.assertEqual(calendar_for_date(selected_date, self.session, current_user), [])
+        self.assertEqual(
+            {item.id for item in calendar_for_month(2026, 11, self.session, current_user)},
+            {other_date.id},
+        )
 
     def test_individual_action_priority_uses_the_associated_feedback(self):
         action = list_actions(self.session, 1, tracked_only=True)[0]
@@ -296,6 +341,72 @@ class IndividualFeedbackActionTests(unittest.TestCase):
             {"total_actions": 2, "pending": 1, "in_progress": 1, "resolved": 0},
         )
 
+    def test_summary_counts_standalone_statuses_without_counting_calendar_or_legacy_actions(self):
+        linked_pending = create_action(
+            self.session,
+            ActionCreate(title="Linked pending", feedback_id=self.feedback[0].id),
+            1,
+        )
+        linked_completed = create_action(
+            self.session,
+            ActionCreate(title="Linked completed", feedback_id=self.feedback[1].id),
+            1,
+        )
+        linked_completed.status = "completed"
+        standalone = [
+            Action(business_id=1, title="Standalone pending", status="pending"),
+            Action(business_id=1, title="Standalone in progress", status="in_progress"),
+            Action(business_id=1, title="Standalone completed", status="completed"),
+        ]
+        calendar_action = Action(
+            business_id=1,
+            title="Calendar event",
+            status="in_progress",
+            is_calendar_event=True,
+        )
+        self.session.add_all([*standalone, calendar_action])
+        self.session.commit()
+        feedback_before = [
+            (item.id, item.status, item.sentiment, item.priority_score)
+            for item in self.session.query(Feedback).filter_by(business_id=1).order_by(Feedback.id)
+        ]
+
+        self.assertEqual(
+            action_summary(self.session, 1, include_standalone=True),
+            {"total_actions": 5, "pending": 2, "in_progress": 1, "resolved": 2},
+        )
+        self.assertEqual(linked_pending.status, "open")
+        self.assertEqual(
+            [
+                (item.id, item.status, item.sentiment, item.priority_score)
+                for item in self.session.query(Feedback).filter_by(business_id=1).order_by(Feedback.id)
+            ],
+            feedback_before,
+        )
+
+    def test_changing_standalone_status_updates_action_summary(self):
+        action = create_action(
+            self.session,
+            ActionCreate(title="Standalone status transition"),
+            1,
+        )
+        self.assertEqual(
+            action_summary(self.session, 1, include_standalone=True),
+            {"total_actions": 3, "pending": 3, "in_progress": 0, "resolved": 0},
+        )
+
+        updated = update_action(
+            self.session,
+            action,
+            ActionUpdate(status="In Progress"),
+            1,
+        )
+        self.assertIsNone(updated.feedback_id)
+        self.assertEqual(
+            action_summary(self.session, 1, include_standalone=True),
+            {"total_actions": 3, "pending": 2, "in_progress": 1, "resolved": 0},
+        )
+
     def test_create_action_without_feedback_stores_null_feedback_id(self):
         data = ActionCreate(title="Independent action", description="No feedback link")
 
@@ -305,6 +416,125 @@ class IndividualFeedbackActionTests(unittest.TestCase):
         self.assertIsNone(stored.feedback_id)
         self.assertEqual(stored.title, "Independent action")
         self.assertEqual(stored.status, "open")
+
+    def test_action_api_creates_lists_opens_and_edits_standalone_action(self):
+        api_engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(api_engine)
+        ApiSession = sessionmaker(bind=api_engine, autoflush=False)
+        setup_session = ApiSession()
+        business = Business(name="standalone-action-api-test")
+        setup_session.add(business)
+        setup_session.flush()
+        feedback = Feedback(
+            business_id=business.id,
+            customer_name="Unchanged feedback",
+            message="Keep this feedback untouched.",
+            status="new",
+        )
+        setup_session.add(feedback)
+        setup_session.commit()
+        business_id = business.id
+        feedback_id = feedback.id
+        before_feedback = (feedback.customer_name, feedback.message, feedback.status)
+        setup_session.close()
+
+        api = FastAPI()
+        api.include_router(actions_router)
+
+        def override_db():
+            db = ApiSession()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        api.dependency_overrides[get_db] = override_db
+        api.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+            business_id=business_id,
+            id=1,
+        )
+        try:
+            with TestClient(api) as client:
+                linked = client.post("/api/actions/", json={
+                    "title": "Linked action",
+                    "description": "Existing linked creation still works.",
+                    "feedback_id": feedback_id,
+                })
+                self.assertEqual(linked.status_code, 201, linked.text)
+                self.assertEqual(linked.json()["feedback_id"], feedback_id)
+                self.assertEqual(linked.json()["feedback_count"], 1)
+
+                summary_before = client.get("/api/actions/summary").json()
+                created = client.post("/api/actions/", json={
+                    "title": "Standalone action",
+                    "description": "No feedback link is required.",
+                    "feedback_id": None,
+                })
+                self.assertEqual(created.status_code, 201, created.text)
+                action_data = created.json()
+                self.assertIsNone(action_data["feedback_id"])
+                self.assertEqual(action_data["feedback_count"], 0)
+                standalone_id = action_data["id"]
+
+                listed = client.get("/api/actions/?tracked_only=true")
+                self.assertEqual(listed.status_code, 200, listed.text)
+                by_id = {item["id"]: item for item in listed.json()}
+                self.assertIn(standalone_id, by_id)
+                self.assertIsNone(by_id[standalone_id]["feedback_id"])
+                self.assertEqual(by_id[standalone_id]["feedback_count"], 0)
+
+                viewed = client.get(f"/api/actions/{standalone_id}")
+                self.assertEqual(viewed.status_code, 200, viewed.text)
+                self.assertIsNone(viewed.json()["feedback_id"])
+
+                updated = client.put(f"/api/actions/{standalone_id}", json={
+                    "title": "Edited standalone action",
+                    "description": "Still independent.",
+                    "status": "In Progress",
+                })
+                self.assertEqual(updated.status_code, 200, updated.text)
+                self.assertEqual(updated.json()["title"], "Edited standalone action")
+                self.assertIsNone(updated.json()["feedback_id"])
+                self.assertEqual(updated.json()["feedback_count"], 0)
+                self.assertEqual(updated.json()["status"], "in_progress")
+
+                filtered = client.get(
+                    "/api/actions/?tracked_only=true&status=in_progress&search=Edited"
+                )
+                self.assertEqual(filtered.status_code, 200, filtered.text)
+                self.assertEqual([item["id"] for item in filtered.json()], [standalone_id])
+
+                summary_after = client.get("/api/actions/summary").json()
+                self.assertEqual(
+                    summary_before,
+                    {"total_actions": 1, "pending": 1, "in_progress": 0, "resolved": 0},
+                )
+                self.assertEqual(
+                    summary_after,
+                    {"total_actions": 2, "pending": 1, "in_progress": 1, "resolved": 0},
+                )
+
+            check_session = ApiSession()
+            saved_feedback = check_session.query(Feedback).filter_by(id=feedback_id).one()
+            self.assertEqual(
+                (saved_feedback.customer_name, saved_feedback.message, saved_feedback.status),
+                before_feedback,
+            )
+            self.assertEqual(
+                check_session.query(Feedback).filter_by(business_id=business_id).count(),
+                1,
+            )
+            saved_action = check_session.query(Action).filter_by(id=standalone_id).one()
+            self.assertIsNone(saved_action.feedback_id)
+            check_session.close()
+        finally:
+            api.dependency_overrides.clear()
+            Base.metadata.drop_all(api_engine)
+            api_engine.dispose()
 
     def test_create_action_with_feedback_still_stores_the_feedback_link(self):
         data = ActionCreate(
@@ -330,10 +560,10 @@ class IndividualFeedbackActionTests(unittest.TestCase):
             {"total_actions": 2, "pending": 1, "in_progress": 1, "resolved": 0},
         )
 
-    def test_action_update_cannot_remove_the_individual_feedback_link(self):
+    def test_action_update_can_remove_an_individual_feedback_link(self):
         action = list_actions(self.session, 1, tracked_only=True)[0]
-        with self.assertRaisesRegex(ValueError, "must remain linked"):
-            update_action(self.session, action, ActionUpdate(feedback_id=None), 1)
+        updated = update_action(self.session, action, ActionUpdate(feedback_id=None), 1)
+        self.assertIsNone(updated.feedback_id)
 
 
 if __name__ == "__main__":

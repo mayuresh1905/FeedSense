@@ -8,13 +8,19 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models import Action, Business, Feedback, ResponseDraft
-from app.routers.feedback import view_feedback
+from app.models import Action, Business, BusinessSettings, Feedback, ResponseDraft
+from app.routers.feedback import response_statuses, view_feedback
 from app.routers.responses import list_responses
 from app.schemas.feedback import FeedbackCreate, FeedbackUpdate
 from app.schemas.response import ResponseContext
 from app.services.feedback_service import create_feedback, update_feedback
-from app.services.response_service import create_draft, get_context, list_drafts_for_feedback, suggest_response
+from app.services.response_service import (
+    create_draft,
+    get_context,
+    list_drafts_for_feedback,
+    list_feedback_response_statuses,
+    suggest_response,
+)
 
 
 class IndividualFeedbackAnalysisTests(unittest.TestCase):
@@ -71,6 +77,40 @@ class IndividualFeedbackAnalysisTests(unittest.TestCase):
         self.assertEqual(updated.sentiment, "Neutral")
         self.assertEqual(updated.sentiment_score, 0.0)
         self.assertEqual(updated.priority_score, 5.0)
+
+    def test_feedback_categories_limit_automatic_classification(self):
+        settings = BusinessSettings(
+            business_id=self.business.id,
+            feedback_sources=["Email", "Files"],
+            feedback_categories=["Feature"],
+        )
+        self.session.add(settings)
+        self.session.commit()
+
+        feedback = create_feedback(
+            self.session,
+            FeedbackCreate(customer_name="Customer", message="Please add a dark mode option."),
+            self.business.id,
+        )
+        self.assertEqual(feedback.category, "Feature")
+
+        settings.feedback_categories = ["Bug"]
+        self.session.commit()
+        updated = update_feedback(
+            self.session,
+            feedback,
+            FeedbackUpdate(message="The application keeps crashing."),
+        )
+        self.assertEqual(updated.category, "Bug")
+
+        settings.feedback_categories = []
+        self.session.commit()
+        updated = update_feedback(
+            self.session,
+            feedback,
+            FeedbackUpdate(message="The service was ordinary."),
+        )
+        self.assertIsNone(updated.category)
 
     def test_response_context_contains_feedback_only_context(self):
         feedback = Feedback(
@@ -140,6 +180,78 @@ class IndividualFeedbackAnalysisTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as error:
             list_responses(999999, self.session, SimpleNamespace(business_id=business_id))
         self.assertEqual(error.exception.status_code, 404)
+
+    def test_feedback_response_status_is_responded_when_any_business_draft_was_sent(self):
+        responded = Feedback(
+            business_id=self.business.id,
+            customer_name="Responded customer",
+            message="A sent response exists.",
+            status="new",
+        )
+        pending = Feedback(
+            business_id=self.business.id,
+            customer_name="Pending customer",
+            message="Only unsent responses exist.",
+            status="new",
+        )
+        other_business = Business(name="other-response-status-test")
+        self.session.add_all([responded, pending, other_business])
+        self.session.flush()
+        other_feedback = Feedback(
+            business_id=other_business.id,
+            customer_name="Other business customer",
+            message="This feedback belongs to another business.",
+            status="new",
+        )
+        self.session.add(other_feedback)
+        self.session.flush()
+        self.session.add_all([
+            ResponseDraft(
+                business_id=self.business.id,
+                feedback_id=responded.id,
+                tone="professional",
+                content="Unsent first draft",
+                status="draft",
+            ),
+            ResponseDraft(
+                business_id=self.business.id,
+                feedback_id=responded.id,
+                tone="professional",
+                content="Successfully sent draft",
+                status="sent",
+            ),
+            ResponseDraft(
+                business_id=self.business.id,
+                feedback_id=pending.id,
+                tone="professional",
+                content="Approved but not sent",
+                status="approved",
+            ),
+            ResponseDraft(
+                business_id=other_business.id,
+                feedback_id=other_feedback.id,
+                tone="professional",
+                content="Another business response",
+                status="sent",
+            ),
+        ])
+        self.session.commit()
+
+        expected = {responded.id: "Responded", pending.id: "Pending"}
+        self.assertEqual(
+            {row["feedback_id"]: row["status"] for row in list_feedback_response_statuses(
+                self.session, self.business.id,
+            )},
+            expected,
+        )
+        api_result = response_statuses(
+            db=self.session,
+            current_user=SimpleNamespace(business_id=self.business.id),
+        )
+        self.assertEqual(
+            {row["feedback_id"]: row["status"] for row in api_result},
+            expected,
+        )
 
     def test_generated_response_follows_selected_feedback_sentiment_and_priority(self):
         cases = [

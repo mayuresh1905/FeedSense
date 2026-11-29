@@ -44,7 +44,7 @@ def band(score: float) -> str:
     return "High" if score >= 7 else "Medium" if score >= 4 else "Low"
 
 
-def analyze(text: str, occurrence_count: int = 1, recency_hours: float = 0.0):
+def analyze(text: str, recency_hours: float = 0.0):
     sentiment = analyze_sentiment(text)
     category = categorize_feedback(text)
     impact = 1.4
@@ -53,14 +53,12 @@ def analyze(text: str, occurrence_count: int = 1, recency_hours: float = 0.0):
         sentiment_score=sentiment["score"],
         issue_text=text,
         category=category,
-        occurrence_count=occurrence_count,
         customer_impact=impact,
     )
     priority_score = calculate_priority(
         sentiment_score=sentiment["score"],
         sentiment_label=sentiment["label"],
         severity_score=severity,
-        occurrence_count=occurrence_count,
         category=category,
         recency_hours=recency_hours,
         customer_impact=impact,
@@ -229,17 +227,26 @@ class SentimentPriorityTests(unittest.TestCase):
                 self.assertEqual(band(severity), expected_severity)
                 self.assertEqual(band(priority_score), band(severity))
 
-    def test_recurrence_and_customer_impact_raise_issue_severity(self):
+    def test_customer_impact_raises_issue_severity(self):
         low_impact = calculate_severity_score(
             "Negative", -0.65, "The app is broken and frustrating.",
-            occurrence_count=1, customer_impact=1.0,
+            customer_impact=1.0,
         )
-        repeated = calculate_severity_score(
+        higher_impact = calculate_severity_score(
             "Negative", -0.65, "The app is broken and frustrating.",
-            occurrence_count=5, customer_impact=3.0,
+            customer_impact=3.0,
         )
-        self.assertGreater(repeated, low_impact)
-        self.assertLess(repeated, 7.0)
+        self.assertGreater(higher_impact, low_impact)
+        self.assertLess(higher_impact, 7.0)
+
+    def test_categorization_respects_enabled_categories(self):
+        self.assertEqual(
+            categorize_feedback("Please add dark mode.", ["Feature", "Other"]),
+            "Feature",
+        )
+        self.assertIsNone(categorize_feedback("The application keeps crashing.", ["Feature"]))
+        self.assertIsNone(categorize_feedback("The application keeps crashing.", []))
+        self.assertIsNone(categorize_feedback("An ordinary observation.", ["Feature"]))
 
 
 if __name__ == "__main__":

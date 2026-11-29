@@ -42,9 +42,7 @@ def calculate_severity_score(
     sentiment_score: float,
     issue_text: str | None = None,
     category: str | None = None,
-    occurrence_count: int = 1,
     customer_impact: float = 1.0,
-    use_similar_complaints: bool = True,
     use_customer_impact: bool = True,
 ) -> float:
     """Estimate issue impact independently from sentiment and priority.
@@ -55,7 +53,6 @@ def calculate_severity_score(
     """
     del category  # Kept in the signature for callers/API compatibility.
     sentiment_score = _number_or(sentiment_score, 0.0)
-    occurrence_count = max(1, int(_number_or(occurrence_count, 1)))
     customer_impact = max(0.0, _number_or(customer_impact, 1.0))
     text = issue_text or ""
 
@@ -72,18 +69,14 @@ def calculate_severity_score(
         # high-severity incident.
         base = 5.0
 
-    recurrence_points = (
-        min(0.75, max(0, occurrence_count - 1) * 0.15)
-        if use_similar_complaints else 0.0
-    )
     impact_points = (
         min(0.75, max(0.0, customer_impact - 1.0) * 0.2)
         if use_customer_impact else 0.0
     )
-    score = base + recurrence_points + impact_points
+    score = base + impact_points
 
-    # Requests and praise stay low-severity even when repeated. Repetition can
-    # raise complaint severity, but never erases a clearly stated workaround.
+    # Requests and praise stay low-severity; a stated workaround also keeps a
+    # complaint below the high-severity band unless a critical problem exists.
     if sentiment_label == "Positive" or (sentiment_label == "Neutral" and is_feature_request(text)):
         score = min(3.9, score)
     elif text and _LOW_IMPACT_PATTERN.search(text) and not _HIGH_IMPACT_PATTERN.search(text):
@@ -98,11 +91,9 @@ def calculate_severity_score(
 
 def calculate_priority(
     sentiment_score: float,
-    occurrence_count: int,
     category: str,
     recency_hours: float = 0.0,
     customer_impact: float = 1.0,
-    use_similar_complaints: bool = True,
     use_negative_sentiment: bool = True,
     use_recency: bool = True,
     use_customer_impact: bool = True,
@@ -129,9 +120,7 @@ def calculate_priority(
             sentiment_score,
             issue_text=issue_text,
             category=category,
-            occurrence_count=occurrence_count,
             customer_impact=customer_impact,
-            use_similar_complaints=use_similar_complaints,
             use_customer_impact=use_customer_impact,
         )
 

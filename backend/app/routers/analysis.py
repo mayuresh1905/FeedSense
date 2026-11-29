@@ -35,13 +35,14 @@ def get_priority_dashboard(
     all_records: bool = False,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
+    search: str | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     try:
         return analytics_service.priority_dashboard(
             db, current_user.business_id, start_date, end_date, page, page_size, all_records,
-            group_by_sentiment=True,
+            group_by_sentiment=True, search=search,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

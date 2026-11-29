@@ -1,4 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -33,7 +35,6 @@ def _response(user: User, item: BusinessSettings) -> dict:
         "business_email": business.email,
         "feedback_sources": item.feedback_sources or [],
         "feedback_categories": item.feedback_categories or [],
-        "priority_similar_complaints": item.priority_similar_complaints,
         "priority_negative_sentiment": item.priority_negative_sentiment,
         "priority_recency": item.priority_recency,
         "priority_customer_impact": item.priority_customer_impact,
@@ -56,9 +57,24 @@ def update_settings(
     current_user: User = Depends(get_current_user),
 ):
     item = _settings(db, current_user.business_id)
-    for key, value in data.model_dump(exclude_unset=True).items():
+    updates = data.model_dump(exclude_unset=True)
+    priority_fields = {
+        "priority_negative_sentiment",
+        "priority_recency",
+        "priority_customer_impact",
+    }
+    changed_priority_fields = {
+        key for key in priority_fields
+        if key in updates and getattr(item, key) != updates[key]
+    }
+    for key, value in updates.items():
         setattr(item, key, value)
-    refresh_business_feedback_priorities(db, current_user.business_id)
+    if changed_priority_fields:
+        refresh_business_feedback_priorities(
+            db,
+            current_user.business_id,
+            recalculate_severity="priority_customer_impact" in changed_priority_fields,
+        )
     db.commit()
     db.refresh(item)
     return _response(current_user, item)
@@ -73,10 +89,27 @@ def update_business_profile(
     business = current_user.business
     if business is None:
         raise HTTPException(status_code=409, detail="Business profile is not configured")
+    login_email = data.email.strip().lower()
+    email_changed = (business.email or "").strip().lower() != login_email
+    if email_changed:
+        duplicate = db.query(User.id).filter(
+            func.lower(User.email) == login_email,
+            User.id != current_user.id,
+        ).first()
+        if duplicate:
+            raise HTTPException(status_code=409, detail="Email already registered")
+
     current_user.username = data.username.strip()
+    if email_changed:
+        current_user.email = login_email
     business.name = data.name.strip()
     business.business_type = data.business_type.strip() if data.business_type else None
-    business.email = data.email.strip().lower() if data.email else None
-    db.commit()
+    business.email = login_email
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Email already registered") from exc
+    db.refresh(current_user)
     db.refresh(business)
     return _response(current_user, _settings(db, current_user.business_id))

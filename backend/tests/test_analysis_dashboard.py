@@ -301,6 +301,133 @@ class AnalysisDashboardTests(unittest.TestCase):
         self.assertEqual([item["sentiment"] for item in result["items"]], ["Negative", "Neutral", "Positive"])
         self.assertEqual(result["total_feedback_analyzed"], 3)
 
+    def test_priority_search_matches_all_display_fields_before_pagination(self):
+        today = date(2026, 11, 28)
+        inserted = []
+        for index in range(12):
+            sentiment = "Positive" if index == 10 else "Negative"
+            item = Feedback(
+                business_id=1,
+                customer_name="Customer Needle" if index == 10 else f"Customer {index}",
+                message=(
+                    "Positive RareNeedle marker phrase"
+                    if index == 10 else f"Negative ordinary issue {index}"
+                ),
+                submitted_at=datetime.combine(today, time(12)),
+                created_at=datetime.combine(today, time(12, index)),
+                priority_score=42.75 if index == 10 else float(index + 1),
+                sentiment=sentiment,
+                category="SpecialCategory" if index == 10 else "General",
+                status="new",
+            )
+            self.session.add(item)
+            self.session.flush()
+            inserted.append(item)
+
+        def sentiment_result(message):
+            return {"label": message.split()[0], "score": 0.0}
+
+        user = SimpleNamespace(business_id=1)
+        with patch("app.services.analytics_service.analyze_sentiment", side_effect=sentiment_result):
+            for term in (
+                "rArEnEe", "MARKER phrase", "specialcategory", "positive",
+                "customer needle", "low", "42.75", "42.75 / 10",
+            ):
+                with self.subTest(term=term):
+                    result = get_priority_dashboard(
+                        start_date=today,
+                        end_date=today,
+                        all_records=True,
+                        page=1,
+                        page_size=5,
+                        search=term,
+                        db=self.session,
+                        current_user=user,
+                    )
+                    self.assertEqual([item["id"] for item in result["items"]], [inserted[10].id])
+                    self.assertEqual(result["total"], 1)
+                    self.assertEqual(result["total_feedback_analyzed"], 12)
+
+            high_results = get_priority_dashboard(
+                start_date=today,
+                end_date=today,
+                all_records=True,
+                page=1,
+                page_size=5,
+                search="HIGH",
+                db=self.session,
+                current_user=user,
+            )
+        self.assertEqual(high_results["total"], 11)
+        self.assertTrue(all(item["priority"] == "high" for item in high_results["items"]))
+
+    def test_priority_search_paginates_filtered_date_range_results(self):
+        today = date(2026, 11, 28)
+        inserted = []
+        for index in range(7):
+            item = Feedback(
+                business_id=1,
+                customer_name=f"Customer {index}",
+                message=f"Negative paginationneedle feedback {index}",
+                submitted_at=datetime.combine(today, time(12)),
+                created_at=datetime.combine(today, time(12, index)),
+                priority_score=8.0,
+                sentiment="Negative",
+                category="General",
+                status="new",
+            )
+            self.session.add(item)
+            self.session.flush()
+            inserted.append(item)
+        outside_range = Feedback(
+            business_id=1,
+            customer_name="Outside Date Range",
+            message="Negative paginationneedle outside",
+            submitted_at=datetime.combine(today - timedelta(days=1), time(12)),
+            created_at=datetime.combine(today - timedelta(days=1), time(12)),
+            priority_score=8.0,
+            sentiment="Negative",
+            category="General",
+            status="new",
+        )
+        self.session.add(outside_range)
+        self.session.flush()
+
+        def sentiment_result(message):
+            return {"label": message.split()[0], "score": 0.0}
+
+        user = SimpleNamespace(business_id=1)
+        with patch("app.services.analytics_service.analyze_sentiment", side_effect=sentiment_result):
+            first_page = get_priority_dashboard(
+                start_date=today,
+                end_date=today,
+                all_records=False,
+                page=1,
+                page_size=5,
+                search="PAGINATIONNEEDLE",
+                db=self.session,
+                current_user=user,
+            )
+            second_page = get_priority_dashboard(
+                start_date=today,
+                end_date=today,
+                all_records=False,
+                page=2,
+                page_size=5,
+                search="PAGINATIONNEEDLE",
+                db=self.session,
+                current_user=user,
+            )
+
+        first_ids = [item["id"] for item in first_page["items"]]
+        second_ids = [item["id"] for item in second_page["items"]]
+        self.assertEqual(first_page["total"], 7)
+        self.assertEqual(second_page["total"], 7)
+        self.assertEqual(len(first_ids), 5)
+        self.assertEqual(len(second_ids), 2)
+        self.assertEqual(set(first_ids + second_ids), {item.id for item in inserted})
+        self.assertNotIn(outside_range.id, first_ids + second_ids)
+
     def test_priority_classification_maps_sentiment_consistently(self):
         cases = (
             ("The delivery was very late.", "Negative", "High"),

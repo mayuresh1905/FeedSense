@@ -70,12 +70,12 @@ class ActionResponse(BaseModel):
 
 
 class ActionTrackingResponse(BaseModel):
-    """Response shape for individual-feedback Actions; excludes group fields."""
+    """Response shape for tracked Actions; excludes legacy group fields."""
 
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    feedback_id: int
+    feedback_id: int | None
     title: str
     description: str | None
     assigned_to: int | None
@@ -87,7 +87,7 @@ class ActionTrackingResponse(BaseModel):
     category: str | None = None
     priority_score: float | None = None
     priority_label: str | None = None
-    feedback_count: int = 1
+    feedback_count: int = 0
     assignee_name: str | None = None
     progress_updates: list[ActionProgressResponse] = Field(default_factory=list)
     completed_at: datetime | None

@@ -1,6 +1,6 @@
 from datetime import date, datetime, time, timedelta
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models import Action, Business, Feedback
@@ -52,6 +52,8 @@ def list_feedback(
     end_date: date | None = None,
     page: int = 1,
     page_size: int | None = 50,
+    *,
+    newest_created_first: bool = False,
 ) -> tuple[list[Feedback], int]:
     query = db.query(Feedback).filter(Feedback.business_id == business_id)
     if search:
@@ -75,12 +77,31 @@ def list_feedback(
     if end_date:
         query = query.filter(Feedback.submitted_at < datetime.combine(end_date + timedelta(days=1), time.min))
     total = query.count()
-    query = query.order_by(Feedback.submitted_at.desc(), Feedback.id.desc())
+    if newest_created_first:
+        query = query.order_by(Feedback.created_at.desc(), Feedback.id.desc())
+    else:
+        query = query.order_by(Feedback.submitted_at.desc(), Feedback.id.desc())
     if page_size is None:
         items = query.all()
     else:
         items = query.offset((page - 1) * page_size).limit(page_size).all()
     return items, total
+
+
+def list_customer_emails(db: Session, business_id: int) -> list[str]:
+    email = func.trim(Feedback.customer_email).label("customer_email")
+    rows = (
+        db.query(email)
+        .filter(
+            Feedback.business_id == business_id,
+            Feedback.customer_email.isnot(None),
+            email != "",
+        )
+        .distinct()
+        .order_by(email)
+        .all()
+    )
+    return [row[0] for row in rows]
 
 
 def get_feedback(db: Session, feedback_id: int, business_id: int) -> Feedback | None:

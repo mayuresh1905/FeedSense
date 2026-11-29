@@ -67,7 +67,12 @@ def search_actions(
 
 @router.get("/summary")
 def action_summary(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    return action_service.action_summary(db, current_user.business_id, optimize_tracking=True)
+    return action_service.action_summary(
+        db,
+        current_user.business_id,
+        optimize_tracking=True,
+        include_standalone=True,
+    )
 
 
 @router.get("/deadline-notifications")

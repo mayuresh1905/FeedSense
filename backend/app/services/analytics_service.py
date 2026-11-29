@@ -179,7 +179,7 @@ def analysis_dashboard(db: Session, business_id: int, start_date: date | None, e
 
 def priority_dashboard(db: Session, business_id: int, start_date: date | None, end_date: date | None,
                        page: int = 1, page_size: int = 20, all_records: bool = False,
-                       group_by_sentiment: bool = False) -> dict:
+                       group_by_sentiment: bool = False, search: str | None = None) -> dict:
     start, end = _all_feedback_bounds(db, business_id) if all_records else _bounds(start_date, end_date)
     query = db.query(Feedback).filter(
         Feedback.business_id == business_id,
@@ -219,12 +219,31 @@ def priority_dashboard(db: Session, business_id: int, start_date: date | None, e
     if group_by_sentiment:
         ordered_items = classification_rows
         ordered_items.sort(key=lambda item: sentiment_order[classifications[item.id]["sentiment"]])
+        search_term = (search or "").strip().casefold()
+        if search_term:
+            def matches_search(item) -> bool:
+                classification = classifications[item.id]
+                score = float(item.priority_score or 0)
+                searchable_values = (
+                    item.message[:180],
+                    item.category,
+                    classification["sentiment"],
+                    classification["priority"],
+                    item.customer_name,
+                    f"{score:.2f} / 10",
+                    str(item.priority_score) if item.priority_score is not None else "",
+                )
+                return any(search_term in str(value or "").casefold() for value in searchable_values)
+
+            ordered_items = [item for item in ordered_items if matches_search(item)]
+        filtered_total = len(ordered_items)
         offset = (page - 1) * page_size
         items = ordered_items[offset:offset + page_size]
     else:
         items = query.order_by(Feedback.priority_score.desc(), Feedback.submitted_at.desc()).offset(
             (page - 1) * page_size
         ).limit(page_size).all()
+        filtered_total = total
     table_items = []
     for item in items:
         classification = classifications[item.id]
@@ -248,7 +267,7 @@ def priority_dashboard(db: Session, business_id: int, start_date: date | None, e
         "items": table_items,
         "page": page,
         "page_size": page_size,
-        "total": total,
+        "total": filtered_total,
         "suggestion": {"kind": "rule_based", "text": _priority_suggestion(items)} if items else None,
     }
 

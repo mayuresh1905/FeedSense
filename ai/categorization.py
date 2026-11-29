@@ -1,6 +1,7 @@
 """Keyword-based categories for a small startup feedback system."""
 
 import re
+from collections.abc import Iterable
 
 CATEGORIES = (
     "Bug",
@@ -97,15 +98,24 @@ _KEYWORDS = {
 }
 
 
-def categorize_feedback(text: str) -> str:
-    """Assign a startup-friendly category from feedback text."""
+def categorize_feedback(
+    text: str,
+    allowed_categories: Iterable[str] | None = None,
+) -> str | None:
+    """Assign a category from feedback text, limited to enabled categories."""
+    enabled_categories = set(allowed_categories) if allowed_categories is not None else set(CATEGORIES)
+    categories = tuple(category for category in CATEGORIES if category in enabled_categories)
+    if not categories:
+        return None
+
     lowered = (text or "").lower()
     if not lowered.strip():
-        return "Other"
+        return "Other" if "Other" in categories else None
 
-    best_category = "Other"
+    best_category = None
     best_hits = 0
-    for category, keywords in _KEYWORDS.items():
+    for category in categories:
+        keywords = _KEYWORDS.get(category, ())
         hits = sum(
             1
             for word in keywords
@@ -115,4 +125,6 @@ def categorize_feedback(text: str) -> str:
         if hits > best_hits:
             best_hits = hits
             best_category = category
-    return best_category
+    if best_category is not None:
+        return best_category
+    return "Other" if "Other" in categories else None

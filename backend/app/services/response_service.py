@@ -1,5 +1,6 @@
 import re
 
+from sqlalchemy import and_, case, func
 from sqlalchemy.orm import Session
 
 from ai.sentiment import is_feature_request
@@ -158,3 +159,20 @@ def list_drafts_for_feedback(
     if not rows:
         return None
     return [draft for _, draft in rows if draft is not None]
+
+
+def list_feedback_response_statuses(db: Session, business_id: int) -> list[dict[str, int | str]]:
+    sent = func.max(case((ResponseDraft.status == "sent", 1), else_=0))
+    rows = db.query(Feedback.id, sent).outerjoin(
+        ResponseDraft,
+        and_(
+            ResponseDraft.business_id == Feedback.business_id,
+            ResponseDraft.feedback_id == Feedback.id,
+        ),
+    ).filter(
+        Feedback.business_id == business_id,
+    ).group_by(Feedback.id).all()
+    return [
+        {"feedback_id": feedback_id, "status": "Responded" if has_sent else "Pending"}
+        for feedback_id, has_sent in rows
+    ]

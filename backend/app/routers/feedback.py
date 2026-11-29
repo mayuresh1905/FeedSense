@@ -17,7 +17,7 @@ from app.schemas.feedback import (
     FeedbackUpdate,
 )
 from app.security import get_current_user
-from app.services import feedback_service
+from app.services import feedback_service, response_service
 from app.services.feedback_update_events import feedback_update_stream, publish_feedback_update
 
 router = APIRouter(prefix="/api/feedback", tags=["feedback"])
@@ -108,8 +108,25 @@ def search_feedback(
     items, total = feedback_service.list_feedback(
         db, current_user.business_id, search, customer_email, product_service, category,
         status_filter, start_date, end_date, page, page_size,
+        newest_created_first=True,
     )
     return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+@router.get("/customer-emails", response_model=list[str])
+def customer_emails(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return feedback_service.list_customer_emails(db, current_user.business_id)
+
+
+@router.get("/response-statuses")
+def response_statuses(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return response_service.list_feedback_response_statuses(db, current_user.business_id)
 
 
 @router.get("/export")

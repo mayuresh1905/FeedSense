@@ -1,0 +1,45 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - ${FEEDSENSE_ENV_FILE:?Set FEEDSENSE_ENV_FILE to a protected production environment file}
+    environment:
+      APP_ENV: production
+      DB_TLS: "true"
+      DB_SSL_CA: /run/secrets/tidb-ca.pem
+    expose:
+      - "8000"
+    restart: unless-stopped
+    networks:
+      - app
+      - backend_egress
+    volumes:
+      - type: bind
+        source: "${TIDB_CA_CERT_PATH:-C:/Users/ACER/certs/isrgrootx1.pem}"
+        target: /run/secrets/tidb-ca.pem
+        read_only: true
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: /api
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ${TLS_CERTIFICATE_PATH:?Set TLS_CERTIFICATE_PATH to the public certificate chain}:/etc/nginx/tls/fullchain.pem:ro
+      - ${TLS_PRIVATE_KEY_PATH:?Set TLS_PRIVATE_KEY_PATH to the TLS private key}:/etc/nginx/tls/privkey.pem:ro
+    restart: unless-stopped
+    networks:
+      - app
+
+networks:
+  app:
+    internal: true
+  backend_egress: {}

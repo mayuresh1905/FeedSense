@@ -21,7 +21,7 @@ def _hours_since(submitted_at: datetime | None) -> float:
 
 
 def _customer_impact(has_email: bool) -> float:
-    # One record is one issue; group occurrence counts no longer affect impact.
+    # Each feedback record is evaluated independently.
     return 1.4 + (0.5 if has_email else 0.0)
 
 
@@ -35,11 +35,9 @@ def refresh_feedback_priority(db: Session, item: Feedback, settings: BusinessSet
         ).first()
     item.priority_score = calculate_priority(
         sentiment_score=item.sentiment_score or 0.0,
-        occurrence_count=1,
         category=item.category or "Other",
         recency_hours=_hours_since(item.submitted_at),
         customer_impact=_customer_impact(bool(item.customer_email)),
-        use_similar_complaints=settings.priority_similar_complaints if settings else True,
         use_negative_sentiment=settings.priority_negative_sentiment if settings else True,
         use_recency=settings.priority_recency if settings else True,
         use_customer_impact=settings.priority_customer_impact if settings else True,
@@ -49,7 +47,12 @@ def refresh_feedback_priority(db: Session, item: Feedback, settings: BusinessSet
     )
 
 
-def refresh_business_feedback_priorities(db: Session, business_id: int) -> None:
+def refresh_business_feedback_priorities(
+    db: Session,
+    business_id: int,
+    *,
+    recalculate_severity: bool = False,
+) -> None:
     """Apply current priority preferences to analyzed feedback for a business."""
     settings = db.query(BusinessSettings).filter(BusinessSettings.business_id == business_id).first()
     items = db.query(Feedback).filter(
@@ -57,6 +60,15 @@ def refresh_business_feedback_priorities(db: Session, business_id: int) -> None:
         Feedback.severity_score.isnot(None),
     ).all()
     for item in items:
+        if recalculate_severity:
+            item.severity_score = calculate_severity_score(
+                sentiment_label=item.sentiment or "Neutral",
+                sentiment_score=item.sentiment_score or 0.0,
+                issue_text=item.message,
+                category=item.category,
+                customer_impact=_customer_impact(bool(item.customer_email)),
+                use_customer_impact=settings.priority_customer_impact if settings else True,
+            )
         refresh_feedback_priority(db, item, settings)
 
 
@@ -68,8 +80,11 @@ def analyze_and_store(
 ) -> Feedback:
     del previous_message  # Retained as a compatible argument for existing callers.
     sentiment = analyze_sentiment(item.message)
-    category = categorize_feedback(item.message)
     settings = db.query(BusinessSettings).filter(BusinessSettings.business_id == item.business_id).first()
+    category = categorize_feedback(
+        item.message,
+        settings.feedback_categories if settings else None,
+    )
 
     item.sentiment = sentiment["label"]
     item.sentiment_score = sentiment["score"]
@@ -79,9 +94,7 @@ def analyze_and_store(
         sentiment_score=sentiment["score"],
         issue_text=item.message,
         category=category,
-        occurrence_count=1,
         customer_impact=_customer_impact(bool(item.customer_email)),
-        use_similar_complaints=settings.priority_similar_complaints if settings else True,
         use_customer_impact=settings.priority_customer_impact if settings else True,
     )
     refresh_feedback_priority(db, item, settings)

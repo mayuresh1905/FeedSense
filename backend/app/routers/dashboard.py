@@ -1,6 +1,6 @@
 from datetime import date, datetime, time, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -32,6 +32,21 @@ def calendar_for_date(
     return action_service.calendar_events(db, current_user.business_id, start, start + timedelta(days=1))
 
 
+@router.get("/calendar/month", response_model=list[ActionResponse])
+def calendar_for_month(
+    year: int = Query(ge=1, le=9998),
+    month: int = Query(ge=1, le=12),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    start = datetime(year, month, 1)
+    if month == 12:
+        end = datetime(year + 1, 1, 1)
+    else:
+        end = datetime(year, month + 1, 1)
+    return action_service.calendar_events(db, current_user.business_id, start, end)
+
+
 @router.get("/calendar/today", response_model=list[ActionResponse])
 def today_actions(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     today = date.today()
@@ -54,7 +69,7 @@ def delete_calendar_event(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = action_service.get_action(db, action_id, current_user.business_id)
+    item = action_service.get_calendar_event(db, action_id, current_user.business_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Calendar event not found")
     try:
