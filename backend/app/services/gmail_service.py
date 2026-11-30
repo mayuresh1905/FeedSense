@@ -75,7 +75,7 @@ def _decrypt_refresh_token(ciphertext: str) -> str:
         payload = base64.urlsafe_b64decode(ciphertext.encode("ascii"))
         return AESGCM(_encryption_key()).decrypt(payload[:12], payload[12:], b"feedsense-gmail-refresh-token-v1").decode("utf-8")
     except Exception as exc:
-        raise GmailServiceError("The stored Gmail authorization cannot be decrypted. Check the configured token-encryption key.") from exc
+        raise GmailAuthorizationRequired("GMAIL_AUTHORIZATION_REQUIRED") from exc
 
 
 def _google_json_request(request: Request) -> dict:
